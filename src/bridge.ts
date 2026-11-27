@@ -50,6 +50,13 @@ export class Bridge {
     this.serverUrl = serverUrl;
   }
 
+  private async compactSession(sessionId: string): Promise<void> {
+    const base = String(this.serverUrl ?? "").replace(/\/$/, "");
+    if (!base) throw new Error("server URL unavailable");
+    const res = await fetch(`${base}/api/session/${encodeURIComponent(sessionId)}/compact`, { method: "POST" });
+    if (!res.ok) throw new Error(`compact failed: ${res.status}`);
+  }
+
   private async replyQuestion(requestID: string, directory: string, answers: string[][]): Promise<void> {
     const base = String(this.serverUrl ?? "").replace(/\/$/, "");
     if (!base) return;
@@ -198,6 +205,7 @@ export class Bridge {
       { command: "sessions", description: "List and switch sessions" },
       { command: "attach", description: "Attach to a session by ID" },
       { command: "abort", description: "Abort current session" },
+      { command: "compact", description: "Compact the active session" },
       { command: "help", description: "Show help" },
     ];
     const seen = new Set(bridgeCmds.map((c) => c.command));
@@ -350,6 +358,19 @@ export class Bridge {
       }
       if (cmd === "new") {
         await this.handleNewSession(chatId, true, true);
+        return;
+      }
+      if (cmd === "compact") {
+        if (!this.state.activeSessionId) {
+          await this.tg.sendMessage(chatId, "No active session.");
+          return;
+        }
+        try {
+          await this.compactSession(this.state.activeSessionId);
+          await this.tg.sendMessage(chatId, "✅ Compacted.");
+        } catch (e) {
+          await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
+        }
         return;
       }
       // OpenCode command
