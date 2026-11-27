@@ -436,11 +436,16 @@ export class Bridge {
     this.promptStartedAt = Date.now();
     await this.tg.sendChatAction(chatId, "typing");
     const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
-    await this.client.session.promptAsync({
-      path: { id: sid },
-      query: { directory: this.state.config.directory },
-      body: { parts },
-    });
+    try {
+      await this.client.session.promptAsync({
+        path: { id: sid },
+        query: { directory: this.state.config.directory },
+        body: { parts },
+      });
+    } catch (e) {
+      await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
+      return;
+    }
     this.runningMessageId = await this.tg.sendMessage(chatId, "⏳ Running…");
   }
 
@@ -461,7 +466,9 @@ export class Bridge {
       try {
         const r = await this.client.session.list({ query: { directory: this.state.config.directory } });
         const list = (r as any)?.data ?? r ?? [];
-        const sorted = [...list].sort((a: any, b: any) => (b?.time?.updated ?? b?.updated ?? 0) - (a?.time?.updated ?? a?.updated ?? 0));
+        const sorted = [...list]
+          .filter((s: any) => !s?.parentID && !s?.parentId && !s?.parent_id)
+          .sort((a: any, b: any) => (b?.time?.updated ?? b?.updated ?? 0) - (a?.time?.updated ?? a?.updated ?? 0));
         id = sorted[0]?.id ?? null;
       } catch {
         // ignore
