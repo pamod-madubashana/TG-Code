@@ -12,12 +12,19 @@ function sanitizeCommand(name: string): string {
   return s.slice(0, 32);
 }
 
+function describeError(err: unknown): string {
+  if (typeof err === "string") return err;
+  const e = err as { data?: { message?: string }; message?: string; error?: { message?: string } };
+  return e?.data?.message ?? e?.message ?? e?.error?.message ?? JSON.stringify(err);
+}
+
 export class Bridge {
   client: any;
   v2: any;
   state: BridgeState;
   tg: Telegram;
   activeChatId: number | null = null;
+  private runningMessageId: number | null = null;
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
@@ -214,7 +221,7 @@ export class Bridge {
 
     if (text.startsWith("/")) {
       const parts = text.slice(1).split(/\s+/);
-      const cmd = parts[0].toLowerCase();
+      const cmd = parts[0].toLowerCase().split("@")[0];
       const args = parts.slice(1).join(" ");
       if (cmd === "start" || cmd === "help") {
         await this.tg.sendMessage(chatId, "TG-Code bridge.\nCommands: /status /project /projects /sessions /attach <id> /abort /cancel /stream /final /all /help\nOpenCode commands are also available.");
@@ -264,7 +271,7 @@ export class Bridge {
         return;
       }
       if (cmd === "new") {
-        await this.handleNewSession(chatId);
+        await this.handleNewSession(chatId, true, true);
         return;
       }
       // OpenCode command
@@ -275,7 +282,7 @@ export class Bridge {
           query: { directory: this.state.config.directory },
           body: { command: ocName, arguments: args },
         });
-        await this.tg.sendMessage(chatId, "⏳ Running…");
+        this.runningMessageId = await this.tg.sendMessage(chatId, "⏳ Running…");
         return;
       }
       await this.tg.sendMessage(chatId, `Unknown command: ${cmd}`);
@@ -301,14 +308,38 @@ export class Bridge {
       query: { directory: this.state.config.directory },
       body: { parts: [{ type: "text", text }] },
     });
-    await this.tg.sendMessage(chatId, "⏳ Running…");
+    this.runningMessageId = await this.tg.sendMessage(chatId, "⏳ Running…");
   }
 
-  async handleNewSession(chatId: number, notify = true): Promise<void> {
-    const r = await this.client.session.create({ query: { directory: this.state.config.directory } });
-    const id = (r as any)?.data?.id ?? (r as any)?.id ?? null;
+  private async clearRunning(chatId: number): Promise<void> {
+    if (this.runningMessageId == null) return;
+    const id = this.runningMessageId;
+    this.runningMessageId = null;
+    try {
+      await this.tg.deleteMessage(chatId, id);
+    } catch {
+      // ignore
+    }
+  }
+
+  async handleNewSession(chatId: number, notify = true, forceNew = false): Promise<void> {
+    let id: string | null = null;
+    if (!forceNew) {
+      try {
+        const r = await this.client.session.list({ query: { directory: this.state.config.directory } });
+        const list = (r as any)?.data ?? r ?? [];
+        const sorted = [...list].sort((a: any, b: any) => (b?.time?.updated ?? b?.updated ?? 0) - (a?.time?.updated ?? a?.updated ?? 0));
+        id = sorted[0]?.id ?? null;
+      } catch {
+        // ignore
+      }
+    }
+    if (!id) {
+      const r = await this.client.session.create({ query: { directory: this.state.config.directory } });
+      id = (r as any)?.data?.id ?? (r as any)?.id ?? null;
+    }
     this.state.activeSessionId = id;
-    if (notify && id) await this.tg.sendMessage(chatId, `Created session ${id}`);
+    if (notify && id) await this.tg.sendMessage(chatId, `Attached ${id}`);
   }
 
   async handleProject(chatId: number): Promise<void> {
@@ -438,8 +469,14 @@ export class Bridge {
       if (sid && sid === this.state.activeSessionId) await this.finalizeStream(sid);
     }
     if (type === "session.error") {
-      const err = event?.properties?.error ?? "Unknown error";
-      if (this.activeChatId) await this.tg.sendMessage(this.activeChatId, `❌ ${escapeHtml(String(err))}`);
+      const sid = event?.properties?.sessionID;
+      if (!sid || sid === this.state.activeSessionId) {
+        if (this.activeChatId) {
+          await this.clearRunning(this.activeChatId);
+          const err = event?.properties?.error ?? "Unknown error";
+          await this.tg.sendMessage(this.activeChatId, `❌ ${escapeHtml(describeError(err))}`);
+        }
+      }
     }
   }
 
@@ -469,6 +506,7 @@ export class Bridge {
   async finalizeStream(sessionId: string): Promise<void> {
     const chatId = this.activeChatId;
     if (!chatId) return;
+    await this.clearRunning(chatId);
     // clear timers
     for (const d of this.state.drafts.values()) {
       if (d.timer) clearTimeout(d.timer);

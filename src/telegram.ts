@@ -49,6 +49,14 @@ export class Telegram {
     });
   }
 
+  async deleteMessage(chatId: number, messageId: number): Promise<void> {
+    await fetch(this.url("deleteMessage"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+    });
+  }
+
   async answerCallbackQuery(id: string, text?: string): Promise<void> {
     await fetch(this.url("answerCallbackQuery"), {
       method: "POST",
