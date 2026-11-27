@@ -106,10 +106,14 @@ export class Bridge {
     const created = await this.ensureTopic();
     await this.loadCommands();
     if (created && this.state.config.groupId) {
-      try {
-        await this.tg.sendMessage(this.state.config.groupId, `${this.state.config.projectName} created`);
-      } catch {
-        // ignore
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await this.tg.sendMessage(this.state.config.groupId, `${this.state.config.projectName} created`);
+          break;
+        } catch (e) {
+          if (attempt === 2) console.error("TG-Code: failed to announce topic", e);
+          else await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        }
       }
     }
     while (this.state.running) {
