@@ -45,7 +45,7 @@ export default async function plugin(input: any, options: any): Promise<any> {
       if (decision) output.status = decision;
     },
     dispose: async () => {
-      state.running = false;
+      await bridge.dispose();
       await pollPromise.catch(() => {});
     },
   };

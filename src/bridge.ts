@@ -1,8 +1,9 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { join, dirname, basename } from "node:path";
 import { Telegram, TGUpdate } from "./telegram.js";
+import { UpdateBus } from "./bus.js";
 import { BridgeState, DraftState, PendingQuestion } from "./state.js";
-import { chunk, escapeHtml } from "./format.js";
+import { chunkHtml, toTelegramBlocks, extractMediaRefs, escapeHtml, type MediaRef } from "./format.js";
 
 function sanitizeCommand(name: string): string {
   let s = name.toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
@@ -17,6 +18,20 @@ function describeError(err: unknown): string {
   return e?.data?.message ?? e?.message ?? e?.error?.message ?? JSON.stringify(err);
 }
 
+function mimeOf(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  const map: Record<string, string> = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+    webp: "image/webp", bmp: "image/bmp", pdf: "application/pdf",
+    txt: "text/plain", md: "text/markdown", json: "application/json",
+    csv: "text/csv", zip: "application/zip", py: "text/x-python",
+    js: "text/javascript", ts: "text/plain", rs: "text/plain", go: "text/plain",
+    sh: "text/x-shellscript", doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  };
+  return map[ext] ?? "application/octet-stream";
+}
+
 export class Bridge {
   client: any;
   state: BridgeState;
@@ -25,6 +40,8 @@ export class Bridge {
   private serverUrl: any;
   private v2: any = null;
   private runningMessageId: number | null = null;
+  private promptStartedAt = 0;
+  private bus: UpdateBus | null = null;
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
@@ -116,17 +133,61 @@ export class Bridge {
         }
       }
     }
+    this.bus = new UpdateBus(this.state.projectDirectory);
+    this.bus.register(this.state.threadId, this.state.projectDirectory);
+    const isPoller = this.bus.tryBecomePoller();
+    if (isPoller) void this.pollToBus();
+    void this.consumeBus(isPoller);
+  }
+
+  private async pollToBus(): Promise<void> {
     while (this.state.running) {
       try {
         const updates = await this.tg.getUpdates(this.state.botOffset);
         for (const u of updates) {
           this.state.botOffset = u.update_id + 1;
-          await this.handleUpdate(u);
+          await this.bus?.publish(u);
         }
+        this.bus?.keepAlive();
       } catch {
         await new Promise((r) => setTimeout(r, 2000));
       }
     }
+  }
+
+  private async consumeBus(isPoller: boolean): Promise<void> {
+    let amPoller = isPoller;
+    let tick = 0;
+    while (this.state.running) {
+      if (!amPoller && ++tick % 20 === 0) {
+        amPoller = this.bus?.tryBecomePoller() ?? false;
+        if (amPoller) void this.pollToBus();
+      }
+      try {
+        const updates = (await this.bus?.readNew()) ?? [];
+        for (const u of updates) {
+          const update = u as TGUpdate;
+          const threadId = update.message?.message_thread_id ?? null;
+          if (threadId != null) {
+            if (threadId !== this.state.threadId) continue;
+          } else if (update.callback_query && !isPoller) {
+            continue;
+          } else if (!update.callback_query && !isPoller) {
+            continue;
+          }
+          await this.handleUpdate(update);
+        }
+        if (amPoller) this.bus?.keepAlive();
+      } catch (e) {
+        console.error("TG-Code: bus consume error", e);
+      }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.state.running = false;
+    this.bus?.release();
   }
 
   async loadCommands(): Promise<void> {
@@ -218,7 +279,8 @@ export class Bridge {
     }
 
     const msg = u.message;
-    if (!msg?.text) return;
+    const mediaItem = msg?.photo?.length ? msg.photo[msg.photo.length - 1] : msg?.document;
+    if (!msg || (!msg.text && !mediaItem)) return;
     const chatId = msg.chat.id;
     if (!this.authorized(chatId, msg.from?.id)) return;
 
@@ -233,7 +295,7 @@ export class Bridge {
     }
 
     this.activeChatId = chatId;
-    const text = msg.text.trim();
+    const text = (msg.text ?? "").trim();
 
     if (text.startsWith("/")) {
       const parts = text.slice(1).split(/\s+/);
@@ -305,10 +367,31 @@ export class Bridge {
       return;
     }
 
-    await this.runPrompt(chatId, text);
+    const parts = await this.incomingParts(msg);
+    if (parts === null) return;
+    await this.runPrompt(chatId, text, parts);
   }
 
-  async runPrompt(chatId: number, text: string): Promise<void> {
+  private async incomingParts(msg: NonNullable<TGUpdate["message"]>): Promise<any[] | null> {
+    const item = msg.photo?.length ? msg.photo[msg.photo.length - 1] : msg.document;
+    if (!item) return [];
+    if (msg.document?.file_size && msg.document.file_size > 10 * 1024 * 1024) {
+      await this.tg.sendMessage(msg.chat.id, "Attachment is larger than 10 MB and was skipped.");
+      return null;
+    }
+    try {
+      const { data, path } = await this.tg.downloadFile(item.file_id);
+      const mime = msg.document?.mime_type ?? mimeOf(path);
+      const filename = msg.document?.file_name ?? basename(path);
+      const url = `data:${mime};base64,${Buffer.from(data).toString("base64")}`;
+      return [{ type: "file", mime, filename, url }];
+    } catch (e) {
+      console.error("TG-Code: failed to download attachment", e);
+      return null;
+    }
+  }
+
+  async runPrompt(chatId: number, text: string, extraParts: any[] = []): Promise<void> {
     if (!this.state.activeSessionId) {
       await this.handleNewSession(chatId, false);
     }
@@ -318,11 +401,13 @@ export class Bridge {
       return;
     }
     this.resetDraft(sid);
+    this.promptStartedAt = Date.now();
     await this.tg.sendChatAction(chatId, "typing");
+    const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
     await this.client.session.promptAsync({
       path: { id: sid },
       query: { directory: this.state.config.directory },
-      body: { parts: [{ type: "text", text }] },
+      body: { parts },
     });
     this.runningMessageId = await this.tg.sendMessage(chatId, "⏳ Running…");
   }
@@ -519,6 +604,54 @@ export class Bridge {
     }
   }
 
+  private recentFiles(since: number): string[] {
+    const root = this.state.projectDirectory;
+    const skip = new Set(["node_modules", ".git", ".tg", "dist", "target", "build", ".cache"]);
+    const found: string[] = [];
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 3 || found.length >= 5) return;
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (skip.has(entry.name)) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(path, depth + 1);
+        } else if (entry.isFile()) {
+          try {
+            const st = statSync(path);
+            if (st.mtimeMs >= since && st.size > 0 && st.size <= 10 * 1024 * 1024) found.push(path);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    walk(root, 0);
+    return found;
+  }
+
+  private async sendMediaFiles(chatId: number, refs: MediaRef[]): Promise<void> {
+    for (const ref of refs) {
+      if (!existsSync(ref.path)) continue;
+      try {
+        const data = readFileSync(ref.path);
+        if (data.length > 10 * 1024 * 1024) continue;
+        const name = basename(ref.path);
+        const mime = mimeOf(name);
+        const image = ref.image || mime.startsWith("image/");
+        if (image) await this.tg.sendPhoto(chatId, data, name, mime, escapeHtml(name));
+        else await this.tg.sendDocument(chatId, data, name, mime, escapeHtml(name));
+      } catch (e) {
+        console.error("TG-Code: failed to send attachment", e);
+      }
+    }
+  }
+
   async finalizeStream(sessionId: string): Promise<void> {
     const chatId = this.activeChatId;
     if (!chatId) return;
@@ -546,12 +679,21 @@ export class Bridge {
       }
     }
     if (text.trim()) {
-      for (const part of chunk(text)) {
+      for (const part of chunkHtml(toTelegramBlocks(text))) {
         await this.tg.sendMessage(chatId, part);
       }
     } else {
       await this.tg.sendMessage(chatId, "✅ Done.");
     }
+
+    const refs = extractMediaRefs(text);
+    const seen = new Set(refs.map((r) => r.path));
+    for (const path of this.recentFiles(this.promptStartedAt)) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      refs.push({ path, image: mimeOf(path).startsWith("image/") });
+    }
+    await this.sendMediaFiles(chatId, refs);
     this.state.drafts.clear();
   }
 }

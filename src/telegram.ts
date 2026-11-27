@@ -2,7 +2,15 @@ const API = "https://api.telegram.org";
 
 export interface TGUpdate {
   update_id: number;
-  message?: { chat: { id: number }; text?: string; from?: { id: number }; message_thread_id?: number };
+  message?: {
+    chat: { id: number };
+    text?: string;
+    caption?: string;
+    from?: { id: number };
+    message_thread_id?: number;
+    photo?: { file_id: string; width: number; height: number }[];
+    document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+  };
   callback_query?: { id: string; data?: string; message?: { chat: { id: number }; message_id: number; text?: string } };
   stopped_message_generation?: { chat: { id: number }; message_id: number };
 }
@@ -55,6 +63,41 @@ export class Telegram {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
     });
+  }
+
+  private async sendMedia(method: "sendPhoto" | "sendDocument", chatId: number, data: Uint8Array, filename: string, mime: string, caption?: string): Promise<number> {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    if (this.threadId) form.append("message_thread_id", String(this.threadId));
+    form.append(method === "sendPhoto" ? "photo" : "document", new Blob([data as BlobPart], { type: mime }), filename);
+    if (caption) form.append("caption", caption.slice(0, 1024));
+    form.append("parse_mode", "HTML");
+    const res = await fetch(this.url(method), { method: "POST", body: form });
+    const json = (await res.json()) as { ok: boolean; result?: { message_id: number } };
+    if (!json.ok || !json.result) throw new Error(`telegram ${method} failed`);
+    return json.result.message_id;
+  }
+
+  async sendPhoto(chatId: number, data: Uint8Array, filename: string, mime: string, caption?: string): Promise<number> {
+    return this.sendMedia("sendPhoto", chatId, data, filename, mime, caption);
+  }
+
+  async sendDocument(chatId: number, data: Uint8Array, filename: string, mime: string, caption?: string): Promise<number> {
+    return this.sendMedia("sendDocument", chatId, data, filename, mime, caption);
+  }
+
+  async downloadFile(fileId: string): Promise<{ data: Uint8Array; path: string }> {
+    const res = await fetch(this.url("getFile"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file_id: fileId }),
+    });
+    const json = (await res.json()) as { ok: boolean; result?: { file_path?: string } };
+    if (!json.ok || !json.result?.file_path) throw new Error("telegram getFile failed");
+    const path = json.result.file_path;
+    const file = await fetch(`https://api.telegram.org/file/bot${this.token}/${path}`);
+    if (!file.ok) throw new Error("telegram file download failed");
+    return { data: new Uint8Array(await file.arrayBuffer()), path };
   }
 
   async answerCallbackQuery(id: string, text?: string): Promise<void> {
