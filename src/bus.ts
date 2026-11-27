@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -42,20 +42,11 @@ export class UpdateBus {
       this.keepAlive();
       return true;
     }
-    if (lease && Date.now() - lease.ts < 20000) return false;
+    if (lease?.id && Date.now() - lease.ts < 20000) return false;
     try {
-      writeFileSync(this.leasePath, JSON.stringify({ id: this.id, ts: Date.now() }), { flag: "wx" });
+      writeFileSync(this.leasePath, JSON.stringify({ id: this.id, ts: Date.now() }));
       return true;
     } catch {
-      try {
-        const current = JSON.parse(readFileSync(this.leasePath, "utf8")) as Lease;
-        if (current.id === this.id) {
-          this.keepAlive();
-          return true;
-        }
-      } catch {
-        // ignore
-      }
       return false;
     }
   }
@@ -71,7 +62,7 @@ export class UpdateBus {
   release(): void {
     try {
       const lease = JSON.parse(readFileSync(this.leasePath, "utf8")) as Lease;
-      if (lease.id === this.id) writeFileSync(this.leasePath, JSON.stringify({ id: "", ts: 0 }));
+      if (lease.id === this.id) unlinkSync(this.leasePath);
     } catch {
       // ignore
     }
