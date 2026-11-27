@@ -1,0 +1,94 @@
+const API = "https://api.telegram.org";
+
+export interface TGUpdate {
+  update_id: number;
+  message?: { chat: { id: number }; text?: string; from?: { id: number }; message_thread_id?: number };
+  callback_query?: { id: string; data?: string; message?: { chat: { id: number }; message_id: number; text?: string } };
+  stopped_message_generation?: { chat: { id: number }; message_id: number };
+}
+
+export class Telegram {
+  threadId: number | null = null;
+  constructor(public token: string) {}
+
+  private withThread(opts: Record<string, unknown>): Record<string, unknown> {
+    return this.threadId ? { message_thread_id: this.threadId, ...opts } : opts;
+  }
+
+  private url(method: string): string {
+    return `${API}/bot${this.token}/${method}`;
+  }
+
+  async getUpdates(offset: number, timeout = 25): Promise<TGUpdate[]> {
+    const res = await fetch(this.url("getUpdates"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ offset, timeout, allowed_updates: ["message", "callback_query"] }),
+    });
+    const json = (await res.json()) as { ok: boolean; result?: TGUpdate[] };
+    if (!json.ok) throw new Error("telegram getUpdates failed");
+    return json.result ?? [];
+  }
+
+  async sendMessage(chatId: number, text: string, opts: Record<string, unknown> = {}): Promise<number> {
+    const res = await fetch(this.url("sendMessage"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(this.withThread({ chat_id: chatId, text, parse_mode: "HTML", ...opts })),
+    });
+    const json = (await res.json()) as { ok: boolean; result?: { message_id: number } };
+    if (!json.ok || !json.result) throw new Error("telegram sendMessage failed");
+    return json.result.message_id;
+  }
+
+  async editMessageText(chatId: number, messageId: number, text: string, opts: Record<string, unknown> = {}): Promise<void> {
+    await fetch(this.url("editMessageText"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(this.withThread({ chat_id: chatId, message_id: messageId, text, parse_mode: "HTML", ...opts })),
+    });
+  }
+
+  async answerCallbackQuery(id: string, text?: string): Promise<void> {
+    await fetch(this.url("answerCallbackQuery"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ callback_query_id: id, text }),
+    });
+  }
+
+  async sendChatAction(chatId: number, action = "typing"): Promise<void> {
+    await fetch(this.url("sendChatAction"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(this.withThread({ chat_id: chatId, action })),
+    });
+  }
+
+  async sendMessageDraft(chatId: number, draftId: number, text: string, opts: Record<string, unknown> = {}): Promise<void> {
+    await fetch(this.url("sendMessageDraft"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(this.withThread({ chat_id: chatId, draft_id: draftId, text, parse_mode: "HTML", ...opts })),
+    });
+  }
+
+  async createForumTopic(chatId: number, name: string): Promise<number> {
+    const res = await fetch(this.url("createForumTopic"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, name }),
+    });
+    const json = (await res.json()) as { ok: boolean; result?: { message_thread_id: number } };
+    if (!json.ok || !json.result) throw new Error("telegram createForumTopic failed");
+    return json.result.message_thread_id;
+  }
+
+  async setMyCommands(commands: { command: string; description: string }[]): Promise<void> {
+    await fetch(this.url("setMyCommands"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ commands }),
+    });
+  }
+}
