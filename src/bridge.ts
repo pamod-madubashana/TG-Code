@@ -3,7 +3,6 @@ import { join, dirname } from "node:path";
 import { Telegram, TGUpdate } from "./telegram.js";
 import { BridgeState, DraftState, PendingQuestion } from "./state.js";
 import { chunk, escapeHtml } from "./format.js";
-import { createOpencodeClient as createV2Client } from "@opencode-ai/sdk/v2";
 
 function sanitizeCommand(name: string): string {
   let s = name.toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
@@ -20,21 +19,29 @@ function describeError(err: unknown): string {
 
 export class Bridge {
   client: any;
-  v2: any;
   state: BridgeState;
   tg: Telegram;
   activeChatId: number | null = null;
+  private serverUrl: any;
+  private v2: any = null;
   private runningMessageId: number | null = null;
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
     this.state = state;
     this.tg = new Telegram(state.config.token);
-    try {
-      this.v2 = createV2Client({ baseUrl: String(serverUrl), directory: state.config.directory });
-    } catch {
-      this.v2 = null;
-    }
+    this.serverUrl = serverUrl;
+  }
+
+  private async replyQuestion(requestID: string, directory: string, answers: string[][]): Promise<void> {
+    const base = String(this.serverUrl ?? "").replace(/\/$/, "");
+    if (!base) return;
+    const url = `${base}/question/${encodeURIComponent(requestID)}/reply?directory=${encodeURIComponent(directory)}`;
+    await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ answers }),
+    });
   }
 
   private topicStorePath(): string {
@@ -65,21 +72,23 @@ export class Bridge {
     }
   }
 
-  async ensureTopic(): Promise<void> {
-    if (!this.state.config.groupId) return;
+  async ensureTopic(): Promise<boolean> {
+    if (!this.state.config.groupId) return false;
     const saved = this.loadThread();
     if (saved) {
       this.state.threadId = saved;
       this.tg.threadId = saved;
-      return;
+      return false;
     }
     try {
       const id = await this.tg.createForumTopic(this.state.config.groupId, this.state.config.topicName);
       this.state.threadId = id;
       this.tg.threadId = id;
       this.saveThread(id);
+      return true;
     } catch {
       // ignore
+      return false;
     }
   }
 
@@ -94,8 +103,15 @@ export class Bridge {
   }
 
   async start(): Promise<void> {
-    await this.ensureTopic();
+    const created = await this.ensureTopic();
     await this.loadCommands();
+    if (created && this.state.config.groupId) {
+      try {
+        await this.tg.sendMessage(this.state.config.groupId, `${this.state.config.projectName} created`);
+      } catch {
+        // ignore
+      }
+    }
     while (this.state.running) {
       try {
         const updates = await this.tg.getUpdates(this.state.botOffset);
@@ -185,11 +201,7 @@ export class Bridge {
             await this.sendQuestion(pending);
           } else {
             try {
-              await this.v2.question.reply({
-                path: { requestID: reqId },
-                query: { directory: this.state.config.directory },
-                body: { answers: pending.answers },
-              });
+              await this.replyQuestion(reqId, this.state.config.directory, pending.answers);
             } catch {
               // ignore
             }

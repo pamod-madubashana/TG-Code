@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { Bridge } from "./bridge.js";
 import { BridgeState } from "./state.js";
 
@@ -20,7 +21,8 @@ export default async function plugin(input: any, options: any): Promise<any> {
   const stream = opts.stream !== false && opts.stream !== "false" && opts.stream !== "final";
   const groupIdRaw = opts.groupId ?? process.env.TELEGRAM_GROUP_ID ?? "";
   const groupId = groupIdRaw ? Number(groupIdRaw) : undefined;
-  const topicName = String(opts.topicName ?? process.env.TELEGRAM_TOPIC_NAME ?? "Project");
+  const projectName = basename(String(input.directory ?? ""));
+  const topicName = String(opts.topicName ?? projectName);
   const state = new BridgeState({
     token,
     allowFrom,
@@ -28,6 +30,7 @@ export default async function plugin(input: any, options: any): Promise<any> {
     stream,
     groupId: groupId && !Number.isNaN(groupId) ? groupId : undefined,
     topicName,
+    projectName,
   });
   const bridge = new Bridge(input.client, state, input.serverUrl);
 

@@ -5,6 +5,7 @@ export interface TGConfig {
   stream: boolean;
   groupId?: number;
   topicName: string;
+  projectName: string;
 }
 
 export interface PendingPermission {
