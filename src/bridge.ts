@@ -177,9 +177,15 @@ export class Bridge {
           const threadId = update.message?.message_thread_id ?? null;
           if (threadId != null) {
             if (threadId !== this.state.threadId) continue;
-          } else if (update.callback_query && !isPoller) {
-            continue;
-          } else if (!update.callback_query && !isPoller) {
+          } else if (update.callback_query) {
+            const raw = update.callback_query.data ?? "";
+            const separator = raw.indexOf("|");
+            if (separator > 0) {
+              if (raw.slice(0, separator) !== this.bus?.id) continue;
+            } else if (!amPoller) {
+              continue;
+            }
+          } else if (!amPoller) {
             continue;
           }
           await this.handleUpdate(update);
@@ -244,7 +250,9 @@ export class Bridge {
       const cq = u.callback_query;
       const chatId = cq.message?.chat.id;
       if (!chatId || !this.authorized(chatId)) return;
-      const data = cq.data ?? "";
+      const rawData = cq.data ?? "";
+      const separator = rawData.indexOf("|");
+      const data = separator > 0 ? rawData.slice(separator + 1) : rawData;
       if (data.startsWith("perm:")) {
         const [, decision, permId] = data.split(":");
         const pending = this.state.pending.get(permId);
@@ -257,8 +265,11 @@ export class Bridge {
       } else if (data.startsWith("sess:")) {
         const sid = data.slice(5);
         this.state.activeSessionId = sid;
-        await this.tg.answerCallbackQuery(cq.id, "Attached");
-        await this.tg.sendMessage(chatId, `Attached ${sid}`);
+        const label = cq.message?.reply_markup?.inline_keyboard
+          ?.flat()
+          .find((b) => b.callback_data === rawData)?.text ?? sid;
+        await this.tg.answerCallbackQuery(cq.id, "Selected");
+        await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(label)} selected`);
       } else if (data.startsWith("q:")) {
         const [, reqId, qIdxStr, optIdxStr] = data.split(":");
         const pending = this.state.pendingQuestions.get(reqId);
@@ -491,7 +502,8 @@ export class Bridge {
       const list = (r as any)?.data ?? r ?? [];
       const recent = list.slice(0, 12);
       const lines = recent.map((s: any) => `- <code>${escapeHtml(String(s.id))}</code> ${escapeHtml(String(s.title ?? ""))}`);
-      const buttons = recent.map((s: any) => [{ text: String(s.title || s.id).slice(0, 40), callback_data: `sess:${s.id}` }]);
+      const pid = this.bus?.id ?? "local";
+      const buttons = recent.map((s: any) => [{ text: String(s.title || s.id).slice(0, 40), callback_data: `${pid}|sess:${s.id}` }]);
       await this.tg.sendMessage(chatId, lines.length ? `Sessions:\n${lines.join("\n")}` : "No sessions.", { reply_markup: { inline_keyboard: buttons } });
     } catch (e) {
       await this.tg.sendMessage(chatId, `Failed to list sessions: ${escapeHtml(String(e))}`);
@@ -508,7 +520,7 @@ export class Bridge {
     if (short) {
       for (let i = 0; i < q.options.length; i++) {
         const o = q.options[i];
-        buttons.push([{ text: String(o.label).slice(0, 64), callback_data: `q:${pending.requestID}:${pending.current}:${i}` }]);
+        buttons.push([{ text: String(o.label).slice(0, 64), callback_data: `${this.bus?.id ?? "local"}|q:${pending.requestID}:${pending.current}:${i}` }]);
       }
       if (q.options.some((o: any) => o.description)) {
         text += "\n" + q.options.map((o: any, i: number) => `${i + 1}. ${escapeHtml(o.label)}${o.description ? " — " + escapeHtml(o.description) : ""}`).join("\n");
@@ -516,7 +528,7 @@ export class Bridge {
     } else {
       text += "\n" + q.options.map((o: any, i: number) => `${i + 1}. ${escapeHtml(o.label)}${o.description ? " — " + escapeHtml(o.description) : ""}`).join("\n");
       for (let i = 0; i < q.options.length; i++) {
-        buttons.push([{ text: String(i + 1), callback_data: `q:${pending.requestID}:${pending.current}:${i}` }]);
+        buttons.push([{ text: String(i + 1), callback_data: `${this.bus?.id ?? "local"}|q:${pending.requestID}:${pending.current}:${i}` }]);
       }
     }
     await this.tg.sendMessage(chatId, text, { reply_markup: { inline_keyboard: buttons } });
@@ -534,9 +546,9 @@ export class Bridge {
     await this.tg.sendMessage(chatId, msg, {
       reply_markup: {
         inline_keyboard: [[
-          { text: "Approve", callback_data: `perm:allow:${permission.id}` },
-          { text: "Always", callback_data: `perm:always:${permission.id}` },
-          { text: "Deny", callback_data: `perm:deny:${permission.id}` },
+          { text: "Approve", callback_data: `${this.bus?.id ?? "local"}|perm:allow:${permission.id}` },
+          { text: "Always", callback_data: `${this.bus?.id ?? "local"}|perm:always:${permission.id}` },
+          { text: "Deny", callback_data: `${this.bus?.id ?? "local"}|perm:deny:${permission.id}` },
         ]],
       },
     });

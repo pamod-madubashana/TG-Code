@@ -11,7 +11,16 @@ export interface TGUpdate {
     photo?: { file_id: string; width: number; height: number }[];
     document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
   };
-  callback_query?: { id: string; data?: string; message?: { chat: { id: number }; message_id: number; text?: string } };
+    callback_query?: {
+      id: string;
+      data?: string;
+      message?: {
+        chat: { id: number };
+        message_id: number;
+        text?: string;
+        reply_markup?: { inline_keyboard?: { text: string; callback_data?: string }[][] };
+      };
+    };
   stopped_message_generation?: { chat: { id: number }; message_id: number };
 }
 
