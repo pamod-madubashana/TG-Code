@@ -249,7 +249,7 @@ export class Bridge {
     if (u.callback_query) {
       const cq = u.callback_query;
       const chatId = cq.message?.chat.id;
-      if (!chatId || !this.authorized(chatId)) return;
+      if (!chatId || !this.authorized(chatId, cq.from?.id)) return;
       const rawData = cq.data ?? "";
       const separator = rawData.indexOf("|");
       const data = separator > 0 ? rawData.slice(separator + 1) : rawData;
@@ -542,7 +542,7 @@ export class Bridge {
   }
 
   async askPermission(permission: any): Promise<"allow" | "deny" | null> {
-    const chatId = this.activeChatId;
+    const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
     if (!chatId) return null;
     const msg = [
       "Permission requested:",

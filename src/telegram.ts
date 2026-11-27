@@ -14,6 +14,7 @@ export interface TGUpdate {
     callback_query?: {
       id: string;
       data?: string;
+      from?: { id: number };
       message?: {
         chat: { id: number };
         message_id: number;
