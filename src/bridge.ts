@@ -42,6 +42,7 @@ export class Bridge {
   private runningMessageId: number | null = null;
   private promptStartedAt = 0;
   private bus: UpdateBus | null = null;
+  private promptedPermissions = new Set<string>();
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
@@ -255,13 +256,19 @@ export class Bridge {
       const data = separator > 0 ? rawData.slice(separator + 1) : rawData;
       if (data.startsWith("perm:")) {
         const [, decision, permId] = data.split(":");
+        const reply = decision === "allow" ? "once" : decision === "always" ? "always" : "reject";
+        try {
+          await this.replyPermission(permId, reply);
+        } catch (e) {
+          console.error("TG-Code: permission reply failed", e);
+        }
         const pending = this.state.pending.get(permId);
         if (pending) {
-          pending.resolve(decision === "allow" || decision === "always" ? "allow" : "deny");
+          pending.resolve(reply === "reject" ? "deny" : "allow");
           this.state.pending.delete(permId);
-          await this.tg.answerCallbackQuery(cq.id, "Recorded");
-          await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(cq.message?.text ?? "")}\n\nResolved: ${decision}`);
         }
+        await this.tg.answerCallbackQuery(cq.id, "Recorded");
+        await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(cq.message?.text ?? "")}\n\nResolved: ${decision}`);
       } else if (data.startsWith("sess:")) {
         const sid = data.slice(5);
         this.state.activeSessionId = sid;
@@ -541,32 +548,36 @@ export class Bridge {
     await this.tg.sendMessage(chatId, text, { reply_markup: { inline_keyboard: buttons } });
   }
 
-  async askPermission(permission: any): Promise<"allow" | "deny" | null> {
+  private async replyPermission(requestId: string, reply: string): Promise<void> {
+    const base = String(this.serverUrl ?? "").replace(/\/$/, "");
+    if (!base) throw new Error("server URL unavailable");
+    const url = `${base}/permission/${encodeURIComponent(requestId)}/reply?directory=${encodeURIComponent(this.state.config.directory)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reply, message: "via Telegram" }),
+    });
+    if (!res.ok) throw new Error(`permission reply failed: ${res.status}`);
+  }
+
+  private async promptPermission(id: string, name: string, patterns: string[]): Promise<void> {
+    if (!id || this.promptedPermissions.has(id)) return;
+    this.promptedPermissions.add(id);
     const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
-    if (!chatId) return null;
+    if (!chatId) return;
     const msg = [
       "Permission requested:",
-      `<b>${escapeHtml(permission.type ?? "tool")}</b>`,
-      permission.pattern ? `pattern: <code>${escapeHtml(String(permission.pattern))}</code>` : "",
-      permission.title ? escapeHtml(permission.title) : "",
-    ].filter(Boolean).join("\n");
+      `<b>${escapeHtml(name || "tool")}</b>`,
+      ...patterns.map((p) => `<code>${escapeHtml(p)}</code>`),
+    ].join("\n");
     await this.tg.sendMessage(chatId, msg, {
       reply_markup: {
         inline_keyboard: [[
-          { text: "Approve", callback_data: `${this.bus?.id ?? "local"}|perm:allow:${permission.id}` },
-          { text: "Always", callback_data: `${this.bus?.id ?? "local"}|perm:always:${permission.id}` },
-          { text: "Deny", callback_data: `${this.bus?.id ?? "local"}|perm:deny:${permission.id}` },
+          { text: "Allow once", callback_data: `${this.bus?.id ?? "local"}|perm:allow:${id}` },
+          { text: "Always", callback_data: `${this.bus?.id ?? "local"}|perm:always:${id}` },
+          { text: "Reject", callback_data: `${this.bus?.id ?? "local"}|perm:deny:${id}` },
         ]],
       },
-    });
-    return new Promise<"allow" | "deny">((resolve) => {
-      this.state.pending.set(permission.id, { resolve, chatId, messageId: 0 });
-      setTimeout(() => {
-        if (this.state.pending.has(permission.id)) {
-          this.state.pending.delete(permission.id);
-          resolve("deny");
-        }
-      }, 300000);
     });
   }
 
@@ -576,6 +587,16 @@ export class Bridge {
 
   async onEvent(event: any): Promise<void> {
     const type = event?.type;
+    if (type === "permission.asked" || type === "permission.v2.asked") {
+      const props = event?.properties ?? {};
+      const data = props.data ?? props;
+      await this.promptPermission(
+        String(data.id ?? data.requestID ?? props.id ?? ""),
+        String(data.permission ?? props.permission ?? "tool"),
+        Array.isArray(data.patterns) ? data.patterns : Array.isArray(props.patterns) ? props.patterns : [],
+      );
+      return;
+    }
     if (type === "session.created") {
       const id = event?.properties?.info?.id ?? event?.properties?.sessionID;
       if (id && !this.state.activeSessionId) this.state.activeSessionId = id;

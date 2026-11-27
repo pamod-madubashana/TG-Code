@@ -40,10 +40,6 @@ export default async function plugin(input: any, options: any): Promise<any> {
     event: async ({ event }: { event: any }) => {
       await bridge.onEvent(event);
     },
-    "permission.ask": async (permission: any, output: { status: string }) => {
-      const decision = await bridge.askPermission(permission);
-      if (decision) output.status = decision;
-    },
     dispose: async () => {
       await bridge.dispose();
       await pollPromise.catch(() => {});
