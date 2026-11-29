@@ -92,23 +92,32 @@ const tui = async api => {
       sidebar_content: () => {
         version();
         const state = current?.status ?? "offline";
-        const label = state === "connected" ? "connected" : state === "connecting" ? "connecting…" : state === "error" ? "error" : "offline";
+        const label = state === "question" ? "question" : state === "permission" ? "permission" : state === "connected" ? "connected" : state === "connecting" ? "connecting…" : state === "error" ? "error" : "offline";
         const theme = api.theme.current;
-        const color = state === "error" ? theme.error : theme.textMuted;
+        const activeColor = state === "error" ? theme.error : state === "question" ? theme.warning : state === "permission" ? theme.accent : theme.success;
+        const dotColor = activeColor;
+        const labelColor = state === "connected" ? theme.textMuted : activeColor;
         return (() => {
           var _el$ = _$createElement("box"),
             _el$2 = _$createElement("text"),
-            _el$4 = _$createElement("text"),
-            _el$5 = _$createTextNode(`• `);
+            _el$4 = _$createElement("box"),
+            _el$5 = _$createElement("text"),
+            _el$7 = _$createElement("text");
           _$insertNode(_el$, _el$2);
           _$insertNode(_el$, _el$4);
           _$setProp(_el$, "flexDirection", "column");
-          _$insertNode(_el$2, _$createTextNode(`TG-Code`));
+          _$insertNode(_el$2, _$createTextNode(`Telegram`));
           _$insertNode(_el$4, _el$5);
-          _$setProp(_el$4, "style", {
-            fg: color
+          _$insertNode(_el$4, _el$7);
+          _$setProp(_el$4, "flexDirection", "row");
+          _$insertNode(_el$5, _$createTextNode(`• `));
+          _$setProp(_el$5, "style", {
+            fg: dotColor
           });
-          _$insert(_el$4, label, null);
+          _$setProp(_el$7, "style", {
+            fg: labelColor
+          });
+          _$insert(_el$7, label);
           _$effect(_$p => _$setProp(_el$2, "style", {
             fg: theme.text
           }, _$p));

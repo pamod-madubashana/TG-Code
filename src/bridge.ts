@@ -200,6 +200,7 @@ export class Bridge {
           pending.resolve(reply === "reject" ? "deny" : "allow");
           this.state.pending.delete(permId);
         }
+        writeStatus("connected");
         await this.tg.answerCallbackQuery(cq.id, "Recorded");
         await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(cq.message?.text ?? "")}\n\nResolved: ${decision}`);
       } else if (data.startsWith("sess:")) {
@@ -242,6 +243,7 @@ export class Bridge {
               await this.tg.sendMessage(chatId, summary);
             }
             this.state.pendingQuestions.delete(reqId);
+            writeStatus("connected");
           }
         }
       }
@@ -592,6 +594,7 @@ export class Bridge {
       output.status = "ask";
       return;
     }
+    writeStatus("permission");
     const patterns = Array.isArray(input?.patterns)
       ? input.patterns
       : Array.isArray(input?.resources)
@@ -609,12 +612,14 @@ export class Bridge {
     );
     const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 60_000));
     const result = await Promise.race([decision, timeout]);
+    writeStatus("connected");
     output.status = result === "allow" ? "allow" : result === "deny" ? "deny" : "ask";
   }
 
   async onEvent(event: any): Promise<void> {
     const type = event?.type;
     if (type === "permission.asked" || type === "permission.v2.asked") {
+      writeStatus("permission");
       const props = event?.properties ?? {};
       const data = props.data ?? props;
       await this.promptPermission(
@@ -632,7 +637,11 @@ export class Bridge {
       const id = event?.properties?.info?.id ?? event?.properties?.sessionID;
       if (id && !this.state.activeSessionId) this.state.activeSessionId = id;
     }
+    if (type === "permission.replied" || type === "question.replied") {
+      writeStatus("connected");
+    }
     if (type === "question.asked") {
+      writeStatus("question");
       const props = event?.properties;
       const sid = props?.sessionID;
       const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
