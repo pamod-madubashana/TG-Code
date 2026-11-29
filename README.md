@@ -13,34 +13,23 @@ Telegram bridge for OpenCode. One long-running Rust daemon owns the Telegram bot
 
 ## Setup
 
-Build the daemon:
+Install from the repo root:
 
 ```sh
-npm run build:daemon
+npm install
+npm run install:plugin
 ```
 
-Add the plugin to `~/.config/opencode/opencode.jsonc`:
-
-```jsonc
-{
-  "plugin": [
-    ["/absolute/path/to/TG-Code", {
-      "stream": true,
-      "groupId": -1005700108119,
-      "daemonBin": "/absolute/path/to/TG-Code/target/release/tg-code-daemon.exe"
-    }]
-  ]
-}
-```
+The installer builds the Rust daemon and TUI plugin, then adds the plugin entries to `~/.config/opencode/opencode.jsonc` and `~/.config/opencode/tui.jsonc`. Use `OPENCODE_CONFIG_DIR` to override the config location.
 
 Environment variables:
 
-- `TELEGRAM_BOT_TOKEN` — bot token.
+- `TELEGRAM_BOT_TOKEN` — bot token (required).
 - `TELEGRAM_ALLOWED_USERS` — comma-separated chat/user ids.
 - `TELEGRAM_GROUP_ID` — forum group id.
 - `TG_CODE_DAEMON_BIN` — optional daemon binary override.
 
-Restart OpenCode after changing config.
+Restart OpenCode after installing.
 
 ## Usage
 

@@ -10,7 +10,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build:daemon": "cargo build --release --manifest-path crates/tg-code-daemon/Cargo.toml",
-    "dev:daemon": "cargo run --manifest-path crates/tg-code-daemon/Cargo.toml"
+    "dev:daemon": "cargo run --manifest-path crates/tg-code-daemon/Cargo.toml",
+    "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {
     "@opencode-ai/plugin": "1.18.34",
