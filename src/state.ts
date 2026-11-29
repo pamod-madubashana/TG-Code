@@ -1,3 +1,5 @@
+import type { DaemonConnection } from "./daemon.js";
+
 export interface TGConfig {
   token: string;
   allowFrom: number[];
@@ -21,30 +23,43 @@ export interface PendingQuestion {
   questions: any[];
   answers: string[][];
   current: number;
+  messageId?: number;
 }
 
 export interface DraftState {
   chatId: number;
   draftId: number;
   text: string;
-  lastSent: number;
-  timer: any;
 }
 
 export class BridgeState {
   config: TGConfig;
+  conn: DaemonConnection;
+  daemonBin?: string;
+  clientId: string;
+  projectId: string;
   activeSessionId: string | null = null;
   threadId: number | null = null;
   pending = new Map<string, PendingPermission>();
   pendingQuestions = new Map<string, PendingQuestion>();
-  botOffset = 0;
   running = true;
-  commands = new Map<string, string>(); // telegram name -> opencode command name
-  drafts = new Map<string, DraftState>(); // messageId -> draft
+  commands = new Map<string, string>();
+  drafts = new Map<string, DraftState>();
   draftCounter = 1;
   projectDirectory: string;
-  constructor(config: TGConfig) {
+
+  constructor(
+    config: TGConfig,
+    conn: DaemonConnection,
+    clientId: string,
+    projectId: string,
+    daemonBin?: string,
+  ) {
     this.config = config;
+    this.conn = conn;
+    this.daemonBin = daemonBin;
+    this.clientId = clientId;
+    this.projectId = projectId;
     this.projectDirectory = config.directory;
   }
 }

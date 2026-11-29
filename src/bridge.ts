@@ -1,7 +1,13 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { join, dirname, basename } from "node:path";
+import { readFileSync, existsSync, statSync } from "node:fs";
+import { isAbsolute, join, basename } from "node:path";
 import { Telegram, TGUpdate } from "./telegram.js";
-import { UpdateBus } from "./bus.js";
+import { debug, writeStatus } from "./debug.js";
+import {
+  daemonJson,
+  ensureDaemon,
+  subscribe,
+  type DaemonConnection,
+} from "./daemon.js";
 import { BridgeState, DraftState, PendingQuestion } from "./state.js";
 import { chunkHtml, toTelegramBlocks, extractMediaRefs, escapeHtml, type MediaRef } from "./format.js";
 
@@ -40,14 +46,14 @@ export class Bridge {
   private serverUrl: any;
   private v2: any = null;
   private runningMessageId: number | null = null;
-  private promptStartedAt = 0;
-  private bus: UpdateBus | null = null;
+  private unsubscribe: (() => void) | null = null;
   private promptedPermissions = new Set<string>();
+  private lastEventErrorLog = 0;
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
     this.state = state;
-    this.tg = new Telegram(state.config.token);
+    this.tg = new Telegram(state.conn, state.config.token);
     this.serverUrl = serverUrl;
   }
 
@@ -56,65 +62,6 @@ export class Bridge {
     if (!base) throw new Error("server URL unavailable");
     const res = await fetch(`${base}/api/session/${encodeURIComponent(sessionId)}/compact`, { method: "POST" });
     if (!res.ok) throw new Error(`compact failed: ${res.status}`);
-  }
-
-  private async replyQuestion(requestID: string, directory: string, answers: string[][]): Promise<void> {
-    const base = String(this.serverUrl ?? "").replace(/\/$/, "");
-    if (!base) return;
-    const url = `${base}/question/${encodeURIComponent(requestID)}/reply?directory=${encodeURIComponent(directory)}`;
-    await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ answers }),
-    });
-  }
-
-  private topicStorePath(): string {
-    return join(this.state.projectDirectory, ".tg", "topics.json");
-  }
-
-  private loadThread(): number | null {
-    try {
-      const path = this.topicStorePath();
-      if (!existsSync(path)) return null;
-      const data = JSON.parse(readFileSync(path, "utf8")) as Record<string, number>;
-      return data[this.state.config.topicName] ?? null;
-    } catch {
-      return null;
-    }
-  }
-
-  private saveThread(threadId: number): void {
-    try {
-      const path = this.topicStorePath();
-      let data: Record<string, number> = {};
-      if (existsSync(path)) data = JSON.parse(readFileSync(path, "utf8"));
-      data[this.state.config.topicName] = threadId;
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify(data, null, 2));
-    } catch {
-      // ignore
-    }
-  }
-
-  async ensureTopic(): Promise<boolean> {
-    if (!this.state.config.groupId) return false;
-    const saved = this.loadThread();
-    if (saved) {
-      this.state.threadId = saved;
-      this.tg.threadId = saved;
-      return false;
-    }
-    try {
-      const id = await this.tg.createForumTopic(this.state.config.groupId, this.state.config.topicName);
-      this.state.threadId = id;
-      this.tg.threadId = id;
-      this.saveThread(id);
-      return true;
-    } catch {
-      // ignore
-      return false;
-    }
   }
 
   authorized(chatId: number, userId?: number): boolean {
@@ -127,81 +74,65 @@ export class Bridge {
     return this.state.config.allowFrom.includes(chatId);
   }
 
+  private async registerWithDaemon(conn: DaemonConnection): Promise<void> {
+    const registration = await daemonJson<{ threadId: number | null }>(
+      conn,
+      "/api/register",
+      {
+        client_id: this.state.clientId,
+        project_id: this.state.projectId,
+        directory: this.state.config.directory,
+        topic_name: this.state.config.topicName,
+        token: this.state.config.token,
+        group_id: this.state.config.groupId ?? null,
+        thread_id: null,
+      },
+    );
+    if (registration.threadId) {
+      this.state.threadId = registration.threadId;
+      this.tg.threadId = registration.threadId;
+    }
+  }
+
+  private async reconnect(): Promise<DaemonConnection> {
+    const conn = await ensureDaemon(this.state.daemonBin);
+    this.state.conn = conn;
+    this.tg.conn = conn;
+    await this.registerWithDaemon(conn);
+    return conn;
+  }
+
   async start(): Promise<void> {
-    const created = await this.ensureTopic();
+    await this.registerWithDaemon(this.state.conn);
     await this.loadCommands();
-    if (created && this.state.config.groupId) {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          await this.tg.sendMessage(this.state.config.groupId, `${this.state.config.projectName} created`);
-          break;
-        } catch (e) {
-          if (attempt === 2) console.error("TG-Code: failed to announce topic", e);
-          else await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-        }
-      }
-    }
-    this.bus = new UpdateBus(this.state.projectDirectory);
-    this.bus.register(this.state.threadId, this.state.projectDirectory);
-    const isPoller = this.bus.tryBecomePoller();
-    if (isPoller) void this.pollToBus();
-    void this.consumeBus(isPoller);
-  }
-
-  private async pollToBus(): Promise<void> {
-    while (this.state.running) {
-      try {
-        const updates = await this.tg.getUpdates(this.state.botOffset);
-        for (const u of updates) {
-          this.state.botOffset = u.update_id + 1;
-          await this.bus?.publish(u);
-        }
-        this.bus?.keepAlive();
-      } catch {
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-    }
-  }
-
-  private async consumeBus(isPoller: boolean): Promise<void> {
-    let amPoller = isPoller;
-    let tick = 0;
-    while (this.state.running) {
-      if (!amPoller && ++tick % 20 === 0) {
-        amPoller = this.bus?.tryBecomePoller() ?? false;
-        if (amPoller) void this.pollToBus();
-      }
-      try {
-        const updates = (await this.bus?.readNew()) ?? [];
-        for (const u of updates) {
-          const update = u as TGUpdate;
-          const threadId = update.message?.message_thread_id ?? null;
-          if (threadId != null) {
-            if (threadId !== this.state.threadId) continue;
-          } else if (update.callback_query) {
-            const raw = update.callback_query.data ?? "";
-            const separator = raw.indexOf("|");
-            if (separator > 0) {
-              if (raw.slice(0, separator) !== this.bus?.id) continue;
-            } else if (!amPoller) {
-              continue;
-            }
-          } else if (!amPoller) {
-            continue;
-          }
-          await this.handleUpdate(update);
-        }
-        if (amPoller) this.bus?.keepAlive();
-      } catch (e) {
-        console.error("TG-Code: bus consume error", e);
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
+    this.unsubscribe = subscribe(
+      () => this.reconnect(),
+      this.state.clientId,
+      (update) => {
+        writeStatus("connected");
+        void this.handleUpdate(update as TGUpdate);
+      },
+      (error) => {
+        const now = Date.now();
+        if (now - this.lastEventErrorLog < 10_000) return;
+        this.lastEventErrorLog = now;
+        writeStatus("error", String(error));
+        console.error("TG-Code: daemon event error", error);
+      },
+    );
   }
 
   async dispose(): Promise<void> {
     this.state.running = false;
-    this.bus?.release();
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    try {
+      await daemonJson(this.state.conn, "/api/unregister", {
+        client_id: this.state.clientId,
+      });
+    } catch {
+      // ignore
+    }
   }
 
   async loadCommands(): Promise<void> {
@@ -254,12 +185,14 @@ export class Bridge {
       const rawData = cq.data ?? "";
       const separator = rawData.indexOf("|");
       const data = separator > 0 ? rawData.slice(separator + 1) : rawData;
+      debug(`callback ${data}`);
       if (data.startsWith("perm:")) {
         const [, decision, permId] = data.split(":");
         const reply = decision === "allow" ? "once" : decision === "always" ? "always" : "reject";
         try {
           await this.replyPermission(permId, reply);
         } catch (e) {
+          debug(`permission reply failed: ${String(e)}`);
           console.error("TG-Code: permission reply failed", e);
         }
         const pending = this.state.pending.get(permId);
@@ -292,12 +225,23 @@ export class Bridge {
             await this.sendQuestion(pending);
           } else {
             try {
-              await this.replyQuestion(reqId, this.state.config.directory, pending.answers);
-            } catch {
-              // ignore
+              await this.replyQuestion(
+                reqId,
+                this.state.config.directory,
+                pending.answers,
+                pending.sessionID,
+              );
+            } catch (e) {
+              debug(`question reply failed: ${String(e)}`);
+              console.error("TG-Code: question reply failed", e);
+            }
+            const summary = this.answerSummary(pending);
+            if (pending.messageId) {
+              await this.tg.editMessageText(chatId, pending.messageId, summary);
+            } else {
+              await this.tg.sendMessage(chatId, summary);
             }
             this.state.pendingQuestions.delete(reqId);
-            await this.tg.sendMessage(chatId, "✅ Answered.");
           }
         }
       }
@@ -440,7 +384,6 @@ export class Bridge {
       return;
     }
     this.resetDraft(sid);
-    this.promptStartedAt = Date.now();
     await this.tg.sendChatAction(chatId, "typing");
     const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
     try {
@@ -516,7 +459,7 @@ export class Bridge {
       const list = (r as any)?.data ?? r ?? [];
       const recent = list.slice(0, 12);
       const lines = recent.map((s: any) => `- <code>${escapeHtml(String(s.id))}</code> ${escapeHtml(String(s.title ?? ""))}`);
-      const pid = this.bus?.id ?? "local";
+      const pid = this.state.clientId;
       const buttons = recent.map((s: any) => [{ text: String(s.title || s.id).slice(0, 40), callback_data: `${pid}|sess:${s.id}` }]);
       await this.tg.sendMessage(chatId, lines.length ? `Sessions:\n${lines.join("\n")}` : "No sessions.", { reply_markup: { inline_keyboard: buttons } });
     } catch (e) {
@@ -524,17 +467,15 @@ export class Bridge {
     }
   }
 
-  async sendQuestion(pending: any): Promise<void> {
-    const chatId = pending.chatId;
+  private questionBody(pending: PendingQuestion): { text: string; buttons: any[] } {
     const q = pending.questions[pending.current];
-    if (!q) return;
     const short = q.options.every((o: any) => String(o.label).split(/\s+/).length <= 5);
     let text = `${escapeHtml(q.question)}`;
     const buttons: any[] = [];
     if (short) {
       for (let i = 0; i < q.options.length; i++) {
         const o = q.options[i];
-        buttons.push([{ text: String(o.label).slice(0, 64), callback_data: `${this.bus?.id ?? "local"}|q:${pending.requestID}:${pending.current}:${i}` }]);
+        buttons.push([{ text: String(o.label).slice(0, 64), callback_data: `${this.state.clientId}|q:${pending.requestID}:${pending.current}:${i}` }]);
       }
       if (q.options.some((o: any) => o.description)) {
         text += "\n" + q.options.map((o: any, i: number) => `${i + 1}. ${escapeHtml(o.label)}${o.description ? " — " + escapeHtml(o.description) : ""}`).join("\n");
@@ -542,29 +483,86 @@ export class Bridge {
     } else {
       text += "\n" + q.options.map((o: any, i: number) => `${i + 1}. ${escapeHtml(o.label)}${o.description ? " — " + escapeHtml(o.description) : ""}`).join("\n");
       for (let i = 0; i < q.options.length; i++) {
-        buttons.push([{ text: String(i + 1), callback_data: `${this.bus?.id ?? "local"}|q:${pending.requestID}:${pending.current}:${i}` }]);
+        buttons.push([{ text: String(i + 1), callback_data: `${this.state.clientId}|q:${pending.requestID}:${pending.current}:${i}` }]);
       }
     }
-    await this.tg.sendMessage(chatId, text, { reply_markup: { inline_keyboard: buttons } });
+    return { text, buttons };
+  }
+
+  private answerSummary(pending: PendingQuestion): string {
+    const lines = ["<b>Questions</b>"];
+    for (let i = 0; i < pending.questions.length; i++) {
+      lines.push(escapeHtml(String(pending.questions[i]?.question ?? "")));
+      for (const answer of pending.answers[i] ?? []) {
+        lines.push(`<b>${escapeHtml(String(answer))}</b>`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  async sendQuestion(pending: PendingQuestion): Promise<void> {
+    const chatId = pending.chatId;
+    const { text, buttons } = this.questionBody(pending);
+    const opts = { reply_markup: { inline_keyboard: buttons } };
+    if (pending.messageId) {
+      await this.tg.editMessageText(chatId, pending.messageId, text, opts);
+      return;
+    }
+    pending.messageId = await this.tg.sendMessage(chatId, text, opts);
+  }
+
+  private async replyQuestion(
+    requestID: string,
+    directory: string,
+    answers: string[][],
+    sessionID?: string,
+  ): Promise<void> {
+    const legacy = await this.client.question.reply({
+      path: { requestID },
+      query: { directory },
+      body: { answers },
+    });
+    if (!legacy.error) return;
+    if (!sessionID) throw describeError(legacy.error);
+    const modern = await this.client.v2.session.question.reply({
+      path: { sessionID, requestID },
+      body: { answers },
+    });
+    if (modern.error) throw describeError(modern.error);
   }
 
   private async replyPermission(requestId: string, reply: string): Promise<void> {
-    const base = String(this.serverUrl ?? "").replace(/\/$/, "");
-    if (!base) throw new Error("server URL unavailable");
-    const url = `${base}/permission/${encodeURIComponent(requestId)}/reply?directory=${encodeURIComponent(this.state.config.directory)}`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ reply, message: "via Telegram" }),
+    const legacy = await this.client.permission.reply({
+      path: { requestID: requestId },
+      query: { directory: this.state.config.directory },
+      body: { reply, message: "via Telegram" },
     });
-    if (!res.ok) throw new Error(`permission reply failed: ${res.status}`);
+    if (!legacy.error) return;
+    const modern = await this.client.v2.session.permission.reply({
+      path: { sessionID: this.state.activeSessionId ?? "", requestID: requestId },
+      body: { reply, message: "via Telegram" },
+    });
+    if (modern.error) throw describeError(modern.error);
   }
 
-  private async promptPermission(id: string, name: string, patterns: string[]): Promise<void> {
-    if (!id || this.promptedPermissions.has(id)) return;
-    this.promptedPermissions.add(id);
+  private async promptPermission(
+    id: string,
+    name: string,
+    patterns: string[],
+    onDecision?: (status: "allow" | "deny") => void,
+  ): Promise<void> {
+    if (!id) return;
     const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
     if (!chatId) return;
+    if (!this.state.pending.has(id)) {
+      this.state.pending.set(id, {
+        resolve: (status) => onDecision?.(status),
+        chatId,
+        messageId: 0,
+      });
+    }
+    if (this.promptedPermissions.has(id)) return;
+    this.promptedPermissions.add(id);
     const msg = [
       "Permission requested:",
       `<b>${escapeHtml(name || "tool")}</b>`,
@@ -573,9 +571,9 @@ export class Bridge {
     await this.tg.sendMessage(chatId, msg, {
       reply_markup: {
         inline_keyboard: [[
-          { text: "Allow once", callback_data: `${this.bus?.id ?? "local"}|perm:allow:${id}` },
-          { text: "Always", callback_data: `${this.bus?.id ?? "local"}|perm:always:${id}` },
-          { text: "Reject", callback_data: `${this.bus?.id ?? "local"}|perm:deny:${id}` },
+          { text: "Allow once", callback_data: `${this.state.clientId}|perm:allow:${id}` },
+          { text: "Always", callback_data: `${this.state.clientId}|perm:always:${id}` },
+          { text: "Reject", callback_data: `${this.state.clientId}|perm:deny:${id}` },
         ]],
       },
     });
@@ -585,6 +583,35 @@ export class Bridge {
     this.state.drafts.clear();
   }
 
+  async onPermissionAsk(
+    input: any,
+    output: { status: "ask" | "deny" | "allow" },
+  ): Promise<void> {
+    const id = String(input?.id ?? input?.requestID ?? "");
+    if (!id) {
+      output.status = "ask";
+      return;
+    }
+    const patterns = Array.isArray(input?.patterns)
+      ? input.patterns
+      : Array.isArray(input?.resources)
+        ? input.resources
+        : [];
+    let settle!: (status: "allow" | "deny") => void;
+    const decision = new Promise<"allow" | "deny">((resolve) => {
+      settle = resolve;
+    });
+    await this.promptPermission(
+      id,
+      String(input?.permission ?? input?.action ?? "tool"),
+      patterns.map(String),
+      settle,
+    );
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 60_000));
+    const result = await Promise.race([decision, timeout]);
+    output.status = result === "allow" ? "allow" : result === "deny" ? "deny" : "ask";
+  }
+
   async onEvent(event: any): Promise<void> {
     const type = event?.type;
     if (type === "permission.asked" || type === "permission.v2.asked") {
@@ -592,8 +619,12 @@ export class Bridge {
       const data = props.data ?? props;
       await this.promptPermission(
         String(data.id ?? data.requestID ?? props.id ?? ""),
-        String(data.permission ?? props.permission ?? "tool"),
-        Array.isArray(data.patterns) ? data.patterns : Array.isArray(props.patterns) ? props.patterns : [],
+        String(data.permission ?? props.action ?? props.permission ?? "tool"),
+        Array.isArray(data.patterns)
+          ? data.patterns.map(String)
+          : Array.isArray(data.resources)
+            ? data.resources.map(String)
+            : [],
       );
       return;
     }
@@ -604,12 +635,15 @@ export class Bridge {
     if (type === "question.asked") {
       const props = event?.properties;
       const sid = props?.sessionID;
-      if (sid && sid === this.state.activeSessionId && this.activeChatId) {
+      const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
+      if (sid && chatId) {
+        if (!this.state.activeSessionId) this.state.activeSessionId = sid;
+        if (!this.activeChatId) this.activeChatId = chatId;
         const reqId = props.id;
         const pending: PendingQuestion = {
           requestID: reqId,
           sessionID: sid,
-          chatId: this.activeChatId,
+          chatId,
           questions: props.questions ?? [],
           answers: [],
           current: 0,
@@ -647,53 +681,34 @@ export class Bridge {
     if (!chatId) return;
     let draft = this.state.drafts.get(messageId);
     if (!draft) {
-      draft = { chatId, draftId: this.state.draftCounter++, text: "", lastSent: 0, timer: null };
+      draft = { chatId, draftId: this.state.draftCounter++, text: "" };
       this.state.drafts.set(messageId, draft);
     }
     draft.text += delta;
     if (!this.state.config.stream) return;
-    const now = Date.now();
-    if (now - draft.lastSent >= 1000) {
-      draft.lastSent = now;
-      await this.tg.sendMessageDraft(chatId, draft.draftId, draft.text);
-    } else {
-      if (draft.timer) clearTimeout(draft.timer);
-      draft.timer = setTimeout(async () => {
-        draft!.lastSent = Date.now();
-        await this.tg.sendMessageDraft(chatId, draft!.draftId, draft!.text);
-      }, 1000 - (now - draft.lastSent));
+    try {
+      await this.tg.draftAppend(messageId, chatId, draft.draftId, delta);
+    } catch (error) {
+      console.error("TG-Code: draft append failed", error);
     }
   }
 
-  private recentFiles(since: number): string[] {
-    const root = this.state.projectDirectory;
-    const skip = new Set(["node_modules", ".git", ".tg", "dist", "target", "build", ".cache"]);
-    const found: string[] = [];
-    const walk = (dir: string, depth: number): void => {
-      if (depth > 3 || found.length >= 5) return;
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (skip.has(entry.name)) continue;
-        const path = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(path, depth + 1);
-        } else if (entry.isFile()) {
-          try {
-            const st = statSync(path);
-            if (st.mtimeMs >= since && st.size > 0 && st.size <= 10 * 1024 * 1024) found.push(path);
-          } catch {
-            // ignore
-          }
-        }
-      }
-    };
-    walk(root, 0);
-    return found;
+  async sendMediaFile(filePath: string, caption: string | undefined, directory: string): Promise<void> {
+    const resolved = isAbsolute(filePath) ? filePath : join(directory, filePath);
+    if (!existsSync(resolved)) throw new Error(`File not found: ${resolved}`);
+    const size = statSync(resolved).size;
+    if (size > 10 * 1024 * 1024) throw new Error("File exceeds 10 MB");
+    const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
+    if (!chatId) throw new Error("No Telegram chat available");
+    const data = readFileSync(resolved);
+    const name = basename(resolved);
+    const mime = mimeOf(name);
+    const text = caption ? escapeHtml(caption) : escapeHtml(name);
+    if (mime.startsWith("image/")) {
+      await this.tg.sendPhoto(chatId, data, name, mime, text);
+    } else {
+      await this.tg.sendDocument(chatId, data, name, mime, text);
+    }
   }
 
   private async sendMediaFiles(chatId: number, refs: MediaRef[]): Promise<void> {
@@ -717,9 +732,12 @@ export class Bridge {
     const chatId = this.activeChatId;
     if (!chatId) return;
     await this.clearRunning(chatId);
-    // clear timers
-    for (const d of this.state.drafts.values()) {
-      if (d.timer) clearTimeout(d.timer);
+    for (const key of this.state.drafts.keys()) {
+      try {
+        await this.tg.draftFlush(key);
+      } catch {
+        // ignore
+      }
     }
     // Prefer accumulated stream text (works for TUI-driven sessions too).
     let text = Array.from(this.state.drafts.values())
@@ -748,12 +766,6 @@ export class Bridge {
     }
 
     const refs = extractMediaRefs(text);
-    const seen = new Set(refs.map((r) => r.path));
-    for (const path of this.recentFiles(this.promptStartedAt)) {
-      if (seen.has(path)) continue;
-      seen.add(path);
-      refs.push({ path, image: mimeOf(path).startsWith("image/") });
-    }
     await this.sendMediaFiles(chatId, refs);
     this.state.drafts.clear();
   }
