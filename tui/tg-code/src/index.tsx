@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createSignal } from "solid-js";
 
 type BridgeStatus = {
-  status: "connecting" | "connected" | "error" | "disconnected";
+  status: "connecting" | "connected" | "question" | "permission" | "error" | "disconnected";
   error?: string;
   ts: number;
 };
@@ -86,19 +86,35 @@ const tui: TuiPlugin = async (api) => {
         version();
         const state = current?.status ?? "offline";
         const label =
-          state === "connected"
-            ? "connected"
-            : state === "connecting"
-              ? "connecting…"
-              : state === "error"
-                ? "error"
-                : "offline";
+          state === "question"
+            ? "question"
+            : state === "permission"
+              ? "permission"
+              : state === "connected"
+                ? "connected"
+                : state === "connecting"
+                  ? "connecting…"
+                  : state === "error"
+                    ? "error"
+                    : "offline";
         const theme = api.theme.current;
-        const color = state === "error" ? theme.error : theme.textMuted;
+        const activeColor =
+          state === "error"
+            ? theme.error
+            : state === "question"
+              ? theme.warning
+              : state === "permission"
+                ? theme.accent
+                : theme.success;
+        const dotColor = activeColor;
+        const labelColor = state === "connected" ? theme.textMuted : activeColor;
         return (
           <box flexDirection="column">
-            <text style={{ fg: theme.text }}>TG-Code</text>
-            <text style={{ fg: color }}>• {label}</text>
+            <text style={{ fg: theme.text }}>Telegram</text>
+            <box flexDirection="row">
+              <text style={{ fg: dotColor }}>• </text>
+              <text style={{ fg: labelColor }}>{label}</text>
+            </box>
           </box>
         );
       },
