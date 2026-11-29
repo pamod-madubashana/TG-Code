@@ -1,0 +1,125 @@
+import { effect as _$effect } from "@opentui/solid";
+import { insert as _$insert } from "@opentui/solid";
+import { createTextNode as _$createTextNode } from "@opentui/solid";
+import { insertNode as _$insertNode } from "@opentui/solid";
+import { setProp as _$setProp } from "@opentui/solid";
+import { createElement as _$createElement } from "@opentui/solid";
+/** @jsxImportSource @opentui/solid */
+
+import { readFileSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { join } from "node:path";
+import { createSignal } from "solid-js";
+function configDir() {
+  if (platform() === "win32" && process.env.APPDATA) {
+    return join(process.env.APPDATA, "tg-code");
+  }
+  return join(homedir(), ".config", "tg-code");
+}
+function readStatus() {
+  try {
+    return JSON.parse(readFileSync(join(configDir(), "status.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+async function healthy() {
+  try {
+    const lock = JSON.parse(readFileSync(join(configDir(), "daemon.json"), "utf8"));
+    if (!lock.port || !lock.token) return false;
+    const res = await fetch(`http://127.0.0.1:${lock.port}/health`, {
+      signal: AbortSignal.timeout(1000)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+const tui = async api => {
+  const [version, setVersion] = createSignal(0);
+  let current = readStatus();
+  let lastErrorTs = 0;
+  let lastToast = 0;
+  const refresh = async () => {
+    const stored = readStatus();
+    let next = stored;
+    if (stored?.status === "connected" && !(await healthy())) {
+      next = {
+        status: "error",
+        error: "daemon unreachable",
+        ts: Date.now()
+      };
+    }
+    current = next;
+    setVersion(value => value + 1);
+    if (!next || next.status !== "error" || next.ts === lastErrorTs) return;
+    lastErrorTs = next.ts;
+    const now = Date.now();
+    if (now - lastToast < 30_000) return;
+    lastToast = now;
+    const message = String(next.error ?? "Telegram bridge error").slice(0, 160);
+    const toast = api.ui.toast;
+    if (typeof toast === "function") {
+      toast({
+        title: "TG-Code",
+        message,
+        variant: "error",
+        duration: 5000
+      });
+    } else if (typeof toast?.show === "function") {
+      toast.show({
+        title: "TG-Code",
+        message,
+        variant: "error",
+        duration: 5000
+      });
+    }
+    void api.attention?.notify?.({
+      title: "TG-Code",
+      message
+    });
+  };
+  void refresh();
+  const timer = setInterval(() => void refresh(), 3000);
+  try {
+    api.lifecycle?.onDispose?.(() => clearInterval(timer));
+  } catch {
+    // ignore
+  }
+  api.slots.register({
+    order: 150,
+    slots: {
+      sidebar_content: () => {
+        version();
+        const state = current?.status ?? "offline";
+        const label = state === "connected" ? "connected" : state === "connecting" ? "connecting…" : state === "error" ? "error" : "offline";
+        const theme = api.theme.current;
+        const color = state === "error" ? theme.error : theme.textMuted;
+        return (() => {
+          var _el$ = _$createElement("box"),
+            _el$2 = _$createElement("text"),
+            _el$4 = _$createElement("text"),
+            _el$5 = _$createTextNode(`• `);
+          _$insertNode(_el$, _el$2);
+          _$insertNode(_el$, _el$4);
+          _$setProp(_el$, "flexDirection", "column");
+          _$insertNode(_el$2, _$createTextNode(`TG-Code`));
+          _$insertNode(_el$4, _el$5);
+          _$setProp(_el$4, "style", {
+            fg: color
+          });
+          _$insert(_el$4, label, null);
+          _$effect(_$p => _$setProp(_el$2, "style", {
+            fg: theme.text
+          }, _$p));
+          return _el$;
+        })();
+      }
+    }
+  });
+};
+const plugin = {
+  id: "tg-code-sidebar",
+  tui
+};
+export default plugin;
