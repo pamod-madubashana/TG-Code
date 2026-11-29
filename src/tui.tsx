@@ -55,18 +55,14 @@ const tui = async (api: any): Promise<void> => {
               : state === "error"
                 ? "error"
                 : "offline";
-        const color =
-          state === "connected"
-            ? "#4ade80"
-            : state === "error"
-              ? "#f87171"
-              : "#fbbf24";
+        const theme = api.theme.current;
+        const color = state === "error" ? theme.error : theme.textMuted;
         return (
-          <box>
-            <text>
+          <box flexDirection="column">
+            <text style={{ fg: theme.text }}>
               <b>TG-Code</b>
             </text>
-            <text fg={color}>• {label}</text>
+            <text style={{ fg: color }}>• {label}</text>
           </box>
         );
       },
