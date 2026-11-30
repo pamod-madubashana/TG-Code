@@ -339,17 +339,17 @@ export class Bridge {
           pending.awaitingCustom = true;
           await this.tg.answerCallbackQuery(cq.id, "Type your answer in chat");
           const question = pending.questions[pending.current];
-          const forceText = `<b>${escapeHtml(String(question?.header ?? `Question ${pending.current + 1}/${pending.questions.length}`))}</b>\n${escapeHtml(String(question?.question ?? ""))}`;
+          const customText = `<b>${escapeHtml(String(question?.header ?? "Custom answer"))}</b>\n${escapeHtml(String(question?.question ?? ""))}`;
           if (pending.messageId) {
-            try {
-              await this.tg.deleteMessage(chatId, pending.messageId);
-            } catch {
-              // ignore
-            }
+            await this.tg.editMessageText(chatId, pending.messageId, customText, {
+              reply_markup: { inline_keyboard: [] },
+            });
           }
-          pending.messageId = await this.tg.sendMessage(chatId, forceText, {
-            reply_markup: { force_reply: true },
-          });
+          pending.customReplyMessageId = await this.tg.sendMessage(
+            chatId,
+            "Reply to this message with your answer…",
+            { reply_markup: { force_reply: true } },
+          );
           writeStatus("question", undefined, pending.sessionID);
         }
       } else if (data.startsWith("q:")) {
@@ -697,6 +697,14 @@ export class Bridge {
     } else {
       await this.tg.sendMessage(chatId, summary);
     }
+    if (pending.customReplyMessageId) {
+      try {
+        await this.tg.deleteMessage(chatId, pending.customReplyMessageId);
+      } catch {
+        // ignore
+      }
+      pending.customReplyMessageId = undefined;
+    }
     this.state.pendingQuestions.delete(pending.requestID);
     this.forgetCallbacks(
       (entry) =>
@@ -1002,6 +1010,13 @@ export class Bridge {
             }
           } else {
             await this.tg.sendMessage(chatId, text);
+          }
+        }
+        if (chatId && pending.customReplyMessageId) {
+          try {
+            await this.tg.deleteMessage(chatId, pending.customReplyMessageId);
+          } catch {
+            // ignore
           }
         }
         this.state.pendingQuestions.delete(requestId);
