@@ -1,6 +1,16 @@
-# TG-Code
+<div align='center'>
+    <h1>TG-Code</h1>
+    <br>
+    <img src='assets/icon.png' width=200>
+    <p>Telegram bridge for OpenCode. One long-running Rust daemon owns the Telegram bot connection; the OpenCode plugin is a thin TypeScript client.
+        <a href="https://github.com/pamod-madubashana/TG-Code"><img src="https://img.shields.io/badge/version-0.1.0-blue" alt="Version"></a>
+        <a href="https://github.com/pamod-madubashana/TG-Code"><img src="https://img.shields.io/badge/Windows-supported-46A75A?logo=windows&logoColor=white" alt="Windows"></a>
+        <a href="https://github.com/pamod-madubashana/TG-Code"><img src="https://img.shields.io/badge/Linux-supported-46A75A?logo=linux&logoColor=white" alt="Linux"></a>
+        <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Built%20with-Rust-DEA584?logo=rust&logoColor=white" alt="Built with Rust"></a>
+        <a href="https://github.com/anomalyco/opencode"><img src="https://img.shields.io/badge/OpenCode-1.18.34-8A2BE2" alt="OpenCode 1.18.34"></a>
+    </p>
+</div>
 
-Telegram bridge for OpenCode. One long-running Rust daemon owns the Telegram bot connection; the OpenCode plugin is a thin TypeScript client.
 
 ## Architecture
 
