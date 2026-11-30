@@ -67,6 +67,14 @@ export class Telegram {
     return Number(result?.message_id ?? 0);
   }
 
+  async sendMessagePlain(
+    chatId: number,
+    text: string,
+    opts: Record<string, unknown> = {},
+  ): Promise<number> {
+    return this.sendMessage(chatId, text, { parse_mode: undefined, ...opts });
+  }
+
   async editMessageText(
     chatId: number,
     messageId: number,
@@ -77,6 +85,15 @@ export class Telegram {
       "editMessageText",
       this.withThread({ chat_id: chatId, message_id: messageId, text, parse_mode: "HTML", ...opts }),
     );
+  }
+
+  async editMessageTextPlain(
+    chatId: number,
+    messageId: number,
+    text: string,
+    opts: Record<string, unknown> = {},
+  ): Promise<void> {
+    await this.editMessageText(chatId, messageId, text, { parse_mode: undefined, ...opts });
   }
 
   async deleteMessage(chatId: number, messageId: number): Promise<void> {
@@ -149,14 +166,6 @@ export class Telegram {
       "sendMessageDraft",
       this.withThread({ chat_id: chatId, draft_id: draftId, text, ...opts }),
     );
-  }
-
-  async draftAppend(key: string, chatId: number, draftId: number, delta: string): Promise<void> {
-    await this.call("draftAppend", { key, chatId, draftId, delta });
-  }
-
-  async draftFlush(key: string): Promise<void> {
-    await this.call("draftFlush", { key });
   }
 
   async createForumTopic(chatId: number, name: string): Promise<number> {
