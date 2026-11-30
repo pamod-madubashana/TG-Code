@@ -76,6 +76,8 @@ export class Bridge {
   private callbacks = new Map<string, CallbackEntry>();
   private compactingSessions = new Set<string>();
   private compactionMessages = new Set<string>();
+  private relayUntil = new Map<string, number>();
+  private readonly relayIdleMs = 10 * 60 * 1000;
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
@@ -115,6 +117,22 @@ export class Bridge {
     for (const [data, entry] of this.callbacks) {
       if (predicate(entry)) this.callbacks.delete(data);
     }
+  }
+
+  private markTelegramInteraction(sessionId?: string): void {
+    const sid = sessionId ?? this.state.activeSessionId ?? undefined;
+    if (!sid) return;
+    this.relayUntil.set(sid, Date.now() + this.relayIdleMs);
+  }
+
+  private isRelayActive(sessionId?: string): boolean {
+    if (!sessionId) return false;
+    const until = this.relayUntil.get(sessionId) ?? 0;
+    if (until <= Date.now()) {
+      this.relayUntil.delete(sessionId);
+      return false;
+    }
+    return true;
   }
 
   private setCompacting(sessionId: string, messageId?: string): void {
@@ -328,6 +346,7 @@ export class Bridge {
       const cq = u.callback_query;
       const chatId = cq.message?.chat.id;
       if (!chatId || !this.authorized(chatId, cq.from?.id)) return;
+      this.markTelegramInteraction();
       const rawData = cq.data ?? "";
       const registered = this.resolveCallback(rawData);
       const separator = rawData.indexOf("|");
@@ -428,6 +447,7 @@ export class Bridge {
     }
 
     this.activeChatId = chatId;
+    this.markTelegramInteraction();
     const text = (msg.text ?? "").trim();
 
     const customPending = Array.from(this.state.pendingQuestions.values()).find(
@@ -448,23 +468,9 @@ export class Bridge {
         await this.tg.sendMessage(chatId, "TG-Code bridge.\nCommands: /status /project /projects /sessions /attach <id> /abort /cancel /stream /final /all /help\nOpenCode commands are also available.");
         return;
       }
-      if (cmd === "status") {
-        await this.tg.sendMessage(chatId, `Active session: ${this.state.activeSessionId ?? "(none)"}\nProject: ${this.state.projectDirectory}\nMode: ${this.state.config.stream ? "all messages" : "final only"}`);
-        return;
-      }
-      if (cmd === "stream" || cmd === "mode") {
-        this.state.config.stream = !this.state.config.stream;
-        await this.tg.sendMessage(chatId, `Mode: ${this.state.config.stream ? "all messages" : "final only"}`);
-        return;
-      }
-      if (cmd === "final") {
-        this.state.config.stream = false;
-        await this.tg.sendMessage(chatId, "Mode: final only");
-        return;
-      }
-      if (cmd === "all") {
-        this.state.config.stream = true;
-        await this.tg.sendMessage(chatId, "Mode: all messages");
+      if (cmd === "status" || cmd === "stream" || cmd === "mode" || cmd === "final" || cmd === "all") {
+        const relay = this.isRelayActive(this.state.activeSessionId ?? undefined) ? "on" : "off";
+        await this.tg.sendMessage(chatId, `Active session: ${this.state.activeSessionId ?? "(none)"}\nProject: ${this.state.projectDirectory}\nRelay: ${relay} (automatic, complete responses only)`);
         return;
       }
       if (cmd === "project") {
@@ -561,6 +567,7 @@ export class Bridge {
       await this.tg.sendMessage(chatId, "Could not create session.");
       return;
     }
+    this.markTelegramInteraction(sid);
     const running = await this.isSessionRunning(sid);
     const queued = running && !!this.v2;
     debug(`runPrompt sid=${sid} busy=${this.busy} running=${running} queued=${queued} text=${text.slice(0, 120)}`);
@@ -1092,6 +1099,8 @@ export class Bridge {
       if (props.field && props.field !== "text") return;
       const partId = String(props.partID ?? props.part?.id ?? "");
       if (!partId || this.partTypes.get(partId) !== "text") return;
+      const meta = props.part?.metadata;
+      if (meta?.kind === "reasoning" || meta?.type === "reasoning" || meta?.thinking === true) return;
       const messageId = String(props.messageID ?? props.part?.messageID ?? "");
       if (this.isAssistantMessage(messageId) && typeof props.delta === "string") {
         await this.streamDelta(messageId, props.delta, sid ?? this.state.activeSessionId ?? "");
@@ -1158,40 +1167,27 @@ export class Bridge {
   }
 
   async streamDelta(messageId: string, delta: string, sessionId: string): Promise<void> {
-    if (!delta) return;
+    if (!delta || !sessionId || !this.isRelayActive(sessionId)) return;
     const chatId = this.targetChatId();
-    if (!chatId || !sessionId) return;
-    if (!this.awaitingFinal && !this.state.drafts.has(messageId)) return;
+    if (!chatId) return;
     let draft = this.state.drafts.get(messageId);
     if (!draft) {
       draft = { chatId, sessionId, text: "", lastEdit: 0 };
       this.state.drafts.set(messageId, draft);
     }
     draft.text += delta;
-    if (!this.state.config.stream) return;
-    try {
-      await this.renderDraft(draft);
-    } catch (error) {
-      console.error("TG-Code: stream edit failed", error);
-    }
   }
 
   private async setStreamText(messageId: string, text: string, sessionId: string): Promise<void> {
+    if (!sessionId || !this.isRelayActive(sessionId)) return;
     const chatId = this.targetChatId();
-    if (!chatId || !sessionId) return;
-    if (!this.awaitingFinal && !this.state.drafts.has(messageId)) return;
+    if (!chatId) return;
     let draft = this.state.drafts.get(messageId);
     if (!draft) {
       draft = { chatId, sessionId, text, lastEdit: 0 };
       this.state.drafts.set(messageId, draft);
     } else {
       draft.text = text;
-    }
-    if (!this.state.config.stream || !text) return;
-    try {
-      await this.renderDraft(draft);
-    } catch (error) {
-      console.error("TG-Code: stream edit failed", error);
     }
   }
 
@@ -1258,20 +1254,22 @@ export class Bridge {
       ([key, draft]) =>
         (!sessionId || draft.sessionId === sessionId) && !this.finalizedMessages.has(key),
     );
-    debug(`finalize session=${sessionId} drafts=${drafts.length} awaiting=${this.awaitingFinal}`);
-    if (drafts.length === 0 && !this.awaitingFinal) return;
+    debug(`finalize session=${sessionId} drafts=${drafts.length} relay=${this.isRelayActive(sessionId)}`);
     this.awaitingFinal = false;
 
     let allText = "";
     for (const [key, draft] of drafts) {
-      if (this.finalizedMessages.has(key)) continue;
+      if (this.finalizedMessages.has(key) || !draft.text.trim()) {
+        this.state.drafts.delete(key);
+        continue;
+      }
       this.finalizedMessages.add(key);
       allText += `${draft.text}\n`;
-      await this.sendHtmlChunks(chatId, draft.text, draft.messageId);
+      await this.sendHtmlChunks(chatId, draft.text);
       this.state.drafts.delete(key);
     }
 
-    if (drafts.length === 0) {
+    if (drafts.length === 0 && this.isRelayActive(sessionId)) {
       let text = "";
       let lastId = "";
       if (sessionId) {
