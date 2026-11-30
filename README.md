@@ -39,6 +39,8 @@ Install TG-Code from https://github.com/pamod-madubashana/TG-Code into this envi
 
 ## Setup
 
+Prebuilt daemon binaries for Windows and Linux are attached to GitHub releases; download one and set `TG_CODE_DAEMON_BIN` to its path to skip the Rust build.
+
 Install from the repo root:
 
 ```sh
