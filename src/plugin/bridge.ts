@@ -168,9 +168,39 @@ export class Bridge {
     );
   }
 
+  private v2Options(): { headers: Record<string, string> } {
+    return {
+      headers: {
+        "x-opencode-directory": encodeURIComponent(String(this.state.config.directory ?? "")),
+      },
+    };
+  }
+
+  private async isSessionRunning(sid: string): Promise<boolean> {
+    if (!this.v2) return this.busy;
+    try {
+      const result = await this.v2.v2.session.active(this.v2Options());
+      if (result.error) return this.busy;
+      const entry = (result.data as Record<string, unknown> | undefined)?.[sid];
+      return (entry as { type?: string } | undefined)?.type === "running" || this.busy;
+    } catch {
+      return this.busy;
+    }
+  }
+
+  private async selectTuiSession(sid: string): Promise<void> {
+    if (!this.v2) return;
+    try {
+      const result = await this.v2.tui.selectSession({ sessionID: sid }, this.v2Options());
+      if (result.error) debug(`tui select failed: ${JSON.stringify(result.error)}`);
+    } catch (error) {
+      debug(`tui select error: ${String(error)}`);
+    }
+  }
+
   private async compactSession(sessionId: string): Promise<void> {
     if (this.v2) {
-      const result = await this.v2.v2.session.compact({ sessionID: sessionId });
+      const result = await this.v2.v2.session.compact({ sessionID: sessionId }, this.v2Options());
       if (result.error) throw result.error;
       return;
     }
@@ -531,7 +561,9 @@ export class Bridge {
       await this.tg.sendMessage(chatId, "Could not create session.");
       return;
     }
-    const queued = this.busy && !!this.v2;
+    const running = await this.isSessionRunning(sid);
+    const queued = running && !!this.v2;
+    debug(`runPrompt sid=${sid} busy=${this.busy} running=${running} queued=${queued} text=${text.slice(0, 120)}`);
     if (!queued) {
       this.busy = true;
       this.awaitingFinal = true;
@@ -540,12 +572,17 @@ export class Bridge {
     }
     try {
       if (this.v2) {
-        const result = await this.v2.v2.session.prompt({
-          sessionID: sid,
-          prompt: toPromptInput(text, extraParts),
-          delivery: queued ? "queue" : undefined,
-        });
+        await this.selectTuiSession(sid);
+        const result = await this.v2.v2.session.prompt(
+          {
+            sessionID: sid,
+            prompt: toPromptInput(text, extraParts),
+            delivery: queued ? "queue" : undefined,
+          },
+          this.v2Options(),
+        );
         if (result.error) throw result.error;
+        debug(`prompt accepted sid=${sid} queued=${queued}`);
       } else {
         const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
         await this.client.session.promptAsync({
