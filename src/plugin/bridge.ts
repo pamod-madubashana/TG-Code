@@ -1,15 +1,17 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { isAbsolute, join, basename } from "node:path";
-import { Telegram, TGUpdate } from "./telegram.js";
-import { debug, writeStatus } from "./debug.js";
+import { createOpencodeClient, OpencodeClient } from "@opencode-ai/sdk/v2";
+import { Telegram, TGUpdate } from "../telegram/client.js";
+import { debug, writeStatus } from "../shared/debug.js";
 import {
   daemonJson,
   ensureDaemon,
   subscribe,
   type DaemonConnection,
-} from "./daemon.js";
+} from "../daemon/client.js";
 import { BridgeState, DraftState, PendingQuestion } from "./state.js";
-import { chunkHtml, toTelegramBlocks, extractMediaRefs, escapeHtml, type MediaRef } from "./format.js";
+import { chunkHtml, toTelegramBlocks, extractMediaRefs, escapeHtml, type MediaRef } from "../telegram/format.js";
 
 function sanitizeCommand(name: string): string {
   let s = name.toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
@@ -43,13 +45,19 @@ interface QueuedPrompt {
   parts: any[];
 }
 
+type CallbackEntry =
+  | { kind: "permission"; requestId: string; decision: "once" | "always" | "reject" }
+  | { kind: "question"; requestID: string; qIdx: number; optIdx: number }
+  | { kind: "question-custom"; requestID: string; qIdx: number }
+  | { kind: "session"; sessionId: string };
+
 export class Bridge {
   client: any;
   state: BridgeState;
   tg: Telegram;
   activeChatId: number | null = null;
   private serverUrl: any;
-  private v2: any = null;
+  private v2: ReturnType<typeof createOpencodeClient> | null = null;
   private runningMessageId: number | null = null;
   private unsubscribe: (() => void) | null = null;
   private promptedPermissions = new Set<string>();
@@ -58,14 +66,62 @@ export class Bridge {
   private awaitingFinal = false;
   private promptQueue: QueuedPrompt[] = [];
   private assistantMessages = new Set<string>();
+  private finalizedMessages = new Set<string>();
   private userMessages = new Set<string>();
   private partTypes = new Map<string, string>();
+  private callbacks = new Map<string, CallbackEntry>();
+  private compactingSessions = new Set<string>();
+  private compactionMessages = new Set<string>();
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
     this.state = state;
     this.tg = new Telegram(state.conn, state.config.token);
     this.serverUrl = serverUrl;
+    try {
+      const baseClient = (client as any)?._client;
+      if (baseClient) {
+        this.v2 = new OpencodeClient({ client: baseClient } as any);
+        debug("v2 client ready via plugin client");
+      } else if (serverUrl) {
+        this.v2 = createOpencodeClient({
+          baseUrl: String(serverUrl).replace(/\/$/, ""),
+          directory: state.config.directory,
+        });
+        debug(`v2 client ready baseUrl=${String(serverUrl).replace(/\/$/, "")}`);
+      }
+    } catch (error) {
+      debug(`v2 client init failed: ${String(error)}`);
+    }
+  }
+
+  private registerCallback(entry: CallbackEntry): string {
+    const token = `c:${randomBytes(4).toString("hex")}`;
+    this.callbacks.set(token, entry);
+    return token;
+  }
+
+  private resolveCallback(data: string): CallbackEntry | undefined {
+    const entry = this.callbacks.get(data);
+    if (entry) this.callbacks.delete(data);
+    return entry;
+  }
+
+  private forgetCallbacks(predicate: (entry: CallbackEntry) => boolean): void {
+    for (const [data, entry] of this.callbacks) {
+      if (predicate(entry)) this.callbacks.delete(data);
+    }
+  }
+
+  private setCompacting(sessionId: string, messageId?: string): void {
+    this.compactingSessions.add(sessionId);
+    if (messageId) this.compactionMessages.add(messageId);
+    writeStatus("compacting", undefined, sessionId);
+  }
+
+  private clearCompacting(sessionId: string): void {
+    this.compactingSessions.delete(sessionId);
+    writeStatus("connected", undefined, sessionId);
   }
 
   private targetChatId(): number | null {
@@ -79,7 +135,9 @@ export class Bridge {
   }
 
   private isAssistantMessage(messageId?: string): boolean {
-    if (!messageId || this.userMessages.has(messageId)) return false;
+    if (!messageId || this.userMessages.has(messageId) || this.compactionMessages.has(messageId)) {
+      return false;
+    }
     this.assistantMessages.add(messageId);
     return true;
   }
@@ -229,8 +287,18 @@ export class Bridge {
       const chatId = cq.message?.chat.id;
       if (!chatId || !this.authorized(chatId, cq.from?.id)) return;
       const rawData = cq.data ?? "";
+      const registered = this.resolveCallback(rawData);
       const separator = rawData.indexOf("|");
-      const data = separator > 0 ? rawData.slice(separator + 1) : rawData;
+      const legacy = separator > 0 ? rawData.slice(separator + 1) : rawData;
+      const data = registered
+        ? registered.kind === "permission"
+          ? `perm:${registered.decision === "once" ? "allow" : registered.decision === "always" ? "always" : "deny"}:${registered.requestId}`
+          : registered.kind === "session"
+            ? `sess:${registered.sessionId}`
+            : registered.kind === "question-custom"
+              ? `qc:${registered.requestID}:${registered.qIdx}`
+              : `q:${registered.requestID}:${registered.qIdx}:${registered.optIdx}`
+        : legacy;
       debug(`callback ${data}`);
       if (data.startsWith("perm:")) {
         const [, decision, permId] = data.split(":");
@@ -246,17 +314,39 @@ export class Bridge {
           pending.resolve(reply === "reject" ? "deny" : "allow");
           this.state.pending.delete(permId);
         }
+        this.forgetCallbacks((entry) => entry.kind === "permission" && entry.requestId === permId);
         writeStatus("connected", undefined, this.state.activeSessionId ?? undefined);
         await this.tg.answerCallbackQuery(cq.id, "Recorded");
         await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(cq.message?.text ?? "")}\n\nResolved: ${decision}`);
       } else if (data.startsWith("sess:")) {
         const sid = data.slice(5);
         this.state.activeSessionId = sid;
+        this.forgetCallbacks((entry) => entry.kind === "session" && entry.sessionId === sid);
         const label = cq.message?.reply_markup?.inline_keyboard
           ?.flat()
           .find((b) => b.callback_data === rawData)?.text ?? sid;
         await this.tg.answerCallbackQuery(cq.id, "Selected");
         await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(label)} selected`);
+      } else if (data.startsWith("qc:")) {
+        const [, reqId, qIdxStr] = data.split(":");
+        const pending = this.state.pendingQuestions.get(reqId);
+        if (pending) {
+          pending.current = Number(qIdxStr);
+          pending.awaitingCustom = true;
+          await this.tg.answerCallbackQuery(cq.id, "Type your answer in chat");
+          await this.tg.editMessageText(
+            chatId,
+            cq.message!.message_id,
+            escapeHtml(String(pending.questions[pending.current]?.question ?? "")),
+            { reply_markup: { inline_keyboard: [] } },
+          );
+          pending.customReplyMessageId = await this.tg.sendMessage(
+            chatId,
+            "Reply to this message with your answer…",
+            { reply_markup: { force_reply: true } },
+          );
+          writeStatus("question", undefined, pending.sessionID);
+        }
       } else if (data.startsWith("q:")) {
         const [, reqId, qIdxStr, optIdxStr] = data.split(":");
         const pending = this.state.pendingQuestions.get(reqId);
@@ -271,25 +361,7 @@ export class Bridge {
             pending.current = qIdx + 1;
             await this.sendQuestion(pending);
           } else {
-            try {
-              await this.replyQuestion(
-                reqId,
-                this.state.config.directory,
-                pending.answers,
-                pending.sessionID,
-              );
-            } catch (e) {
-              debug(`question reply failed: ${String(e)}`);
-              console.error("TG-Code: question reply failed", e);
-            }
-            const summary = this.answerSummary(pending);
-            if (pending.messageId) {
-              await this.tg.editMessageText(chatId, pending.messageId, summary);
-            } else {
-              await this.tg.sendMessage(chatId, summary);
-            }
-            this.state.pendingQuestions.delete(reqId);
-            writeStatus("connected", undefined, pending.sessionID);
+            await this.completeQuestion(pending, chatId);
           }
         }
       }
@@ -314,6 +386,16 @@ export class Bridge {
 
     this.activeChatId = chatId;
     const text = (msg.text ?? "").trim();
+
+    const customPending = Array.from(this.state.pendingQuestions.values()).find(
+      (pending) => pending.awaitingCustom && pending.chatId === chatId,
+    );
+    if (customPending && text && !text.startsWith("/")) {
+      customPending.awaitingCustom = false;
+      customPending.answers[customPending.current] = [text];
+      await this.completeQuestion(customPending, chatId);
+      return;
+    }
 
     if (text.startsWith("/")) {
       const parts = text.slice(1).split(/\s+/);
@@ -362,7 +444,6 @@ export class Bridge {
       if (cmd === "abort" || cmd === "cancel") {
         if (this.state.activeSessionId) {
           await this.client.session.abort({ path: { id: this.state.activeSessionId }, query: { directory: this.state.config.directory } });
-          await this.tg.sendMessage(chatId, "Aborted.");
         }
         return;
       }
@@ -375,10 +456,13 @@ export class Bridge {
           await this.tg.sendMessage(chatId, "No active session.");
           return;
         }
+        const sid = this.state.activeSessionId;
+        this.setCompacting(sid);
         try {
-          await this.compactSession(this.state.activeSessionId);
-          await this.tg.sendMessage(chatId, "✅ Compacted.");
+          await this.compactSession(sid);
+          this.clearCompacting(sid);
         } catch (e) {
+          writeStatus("error", describeError(e), sid);
           await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
         }
         return;
@@ -519,8 +603,10 @@ export class Bridge {
       const list = (r as any)?.data ?? r ?? [];
       const recent = list.slice(0, 12);
       const lines = recent.map((s: any) => `- <code>${escapeHtml(String(s.id))}</code> ${escapeHtml(String(s.title ?? ""))}`);
-      const pid = this.state.clientId;
-      const buttons = recent.map((s: any) => [{ text: String(s.title || s.id).slice(0, 40), callback_data: `${pid}|sess:${s.id}` }]);
+      const buttons = recent.map((s: any) => [{
+        text: String(s.title || s.id).slice(0, 40),
+        callback_data: this.registerCallback({ kind: "session", sessionId: String(s.id) }),
+      }]);
       await this.tg.sendMessage(chatId, lines.length ? `Sessions:\n${lines.join("\n")}` : "No sessions.", { reply_markup: { inline_keyboard: buttons } });
     } catch (e) {
       await this.tg.sendMessage(chatId, `Failed to list sessions: ${escapeHtml(String(e))}`);
@@ -535,7 +621,15 @@ export class Bridge {
     if (short) {
       for (let i = 0; i < q.options.length; i++) {
         const o = q.options[i];
-        buttons.push([{ text: String(o.label).slice(0, 64), callback_data: `${this.state.clientId}|q:${pending.requestID}:${pending.current}:${i}` }]);
+        buttons.push([{
+          text: String(o.label).slice(0, 64),
+          callback_data: this.registerCallback({
+            kind: "question",
+            requestID: pending.requestID,
+            qIdx: pending.current,
+            optIdx: i,
+          }),
+        }]);
       }
       if (q.options.some((o: any) => o.description)) {
         text += "\n" + q.options.map((o: any, i: number) => `${i + 1}. ${escapeHtml(o.label)}${o.description ? " — " + escapeHtml(o.description) : ""}`).join("\n");
@@ -543,8 +637,26 @@ export class Bridge {
     } else {
       text += "\n" + q.options.map((o: any, i: number) => `${i + 1}. ${escapeHtml(o.label)}${o.description ? " — " + escapeHtml(o.description) : ""}`).join("\n");
       for (let i = 0; i < q.options.length; i++) {
-        buttons.push([{ text: String(i + 1), callback_data: `${this.state.clientId}|q:${pending.requestID}:${pending.current}:${i}` }]);
+        buttons.push([{
+          text: String(i + 1),
+          callback_data: this.registerCallback({
+            kind: "question",
+            requestID: pending.requestID,
+            qIdx: pending.current,
+            optIdx: i,
+          }),
+        }]);
       }
+    }
+    if (q.custom !== false) {
+      buttons.push([{
+        text: "Type your own answer",
+        callback_data: this.registerCallback({
+          kind: "question-custom",
+          requestID: pending.requestID,
+          qIdx: pending.current,
+        }),
+      }]);
     }
     return { text, buttons };
   }
@@ -558,6 +670,43 @@ export class Bridge {
       }
     }
     return lines.join("\n");
+  }
+
+  private async completeQuestion(pending: PendingQuestion, chatId: number): Promise<void> {
+    try {
+      await this.replyQuestion(
+        pending.requestID,
+        this.state.config.directory,
+        pending.answers,
+        pending.sessionID,
+      );
+    } catch (e) {
+      debug(`question reply failed: ${String(e)}`);
+      console.error("TG-Code: question reply failed", e);
+    }
+    const summary = this.answerSummary(pending);
+    if (pending.messageId) {
+      await this.tg.editMessageText(chatId, pending.messageId, summary, {
+        reply_markup: { inline_keyboard: [] },
+      });
+    } else {
+      await this.tg.sendMessage(chatId, summary);
+    }
+    if (pending.customReplyMessageId) {
+      try {
+        await this.tg.deleteMessage(chatId, pending.customReplyMessageId);
+      } catch {
+        // ignore
+      }
+      pending.customReplyMessageId = undefined;
+    }
+    this.state.pendingQuestions.delete(pending.requestID);
+    this.forgetCallbacks(
+      (entry) =>
+        (entry.kind === "question" || entry.kind === "question-custom") &&
+        entry.requestID === pending.requestID,
+    );
+    writeStatus("connected", undefined, pending.sessionID);
   }
 
   async sendQuestion(pending: PendingQuestion): Promise<void> {
@@ -575,34 +724,44 @@ export class Bridge {
     requestID: string,
     directory: string,
     answers: string[][],
-    sessionID?: string,
+    _sessionID?: string,
   ): Promise<void> {
+    if (this.v2) {
+      debug(`question reply ${requestID} via v2`);
+      const modern = await this.v2.question.reply({
+        requestID,
+        directory,
+        answers,
+      });
+      if (modern.error) throw describeError(modern.error);
+      return;
+    }
     const legacy = await this.client.question.reply({
       path: { requestID },
       query: { directory },
       body: { answers },
     });
-    if (!legacy.error) return;
-    if (!sessionID) throw describeError(legacy.error);
-    const modern = await this.client.v2.session.question.reply({
-      path: { sessionID, requestID },
-      body: { answers },
-    });
-    if (modern.error) throw describeError(modern.error);
+    if (legacy.error) throw describeError(legacy.error);
   }
 
   private async replyPermission(requestId: string, reply: string): Promise<void> {
+    if (this.v2) {
+      debug(`permission reply ${requestId} via v2`);
+      const modern = await this.v2.permission.reply({
+        requestID: requestId,
+        directory: this.state.config.directory,
+        reply: reply as "once" | "always" | "reject",
+        message: "via Telegram",
+      });
+      if (modern.error) throw describeError(modern.error);
+      return;
+    }
     const legacy = await this.client.permission.reply({
       path: { requestID: requestId },
       query: { directory: this.state.config.directory },
       body: { reply, message: "via Telegram" },
     });
-    if (!legacy.error) return;
-    const modern = await this.client.v2.session.permission.reply({
-      path: { sessionID: this.state.activeSessionId ?? "", requestID: requestId },
-      body: { reply, message: "via Telegram" },
-    });
-    if (modern.error) throw describeError(modern.error);
+    if (legacy.error) throw describeError(legacy.error);
   }
 
   private async promptPermission(
@@ -630,15 +789,43 @@ export class Bridge {
       `<b>${escapeHtml(name || "tool")}</b>`,
       ...patterns.map((p) => `<code>${escapeHtml(p)}</code>`),
     ].join("\n");
-    pending.messageId = await this.tg.sendMessage(chatId, msg, {
+    const callbackData = {
+      once: this.registerCallback({ kind: "permission", requestId: id, decision: "once" }),
+      always: this.registerCallback({ kind: "permission", requestId: id, decision: "always" }),
+      reject: this.registerCallback({ kind: "permission", requestId: id, decision: "reject" }),
+    };
+    const opts = {
       reply_markup: {
         inline_keyboard: [[
-          { text: "Allow once", callback_data: `${this.state.clientId}|perm:allow:${id}` },
-          { text: "Always", callback_data: `${this.state.clientId}|perm:always:${id}` },
-          { text: "Reject", callback_data: `${this.state.clientId}|perm:deny:${id}` },
+          { text: "Allow once", callback_data: callbackData.once },
+          { text: "Always", callback_data: callbackData.always },
+          { text: "Reject", callback_data: callbackData.reject },
         ]],
       },
-    });
+    };
+    debug(`permission prompt ${id} chat=${chatId} thread=${this.tg.threadId ?? "none"}`);
+    let sent = false;
+    try {
+      pending.messageId = await this.tg.sendMessage(chatId, msg, opts);
+      sent = true;
+    } catch (error) {
+      debug(`permission prompt failed: ${String(error)}`);
+      const threadId = this.tg.threadId;
+      this.tg.threadId = null;
+      try {
+        pending.messageId = await this.tg.sendMessage(chatId, msg, opts);
+        sent = true;
+      } catch (fallbackError) {
+        debug(`permission prompt fallback failed: ${String(fallbackError)}`);
+      } finally {
+        this.tg.threadId = threadId;
+      }
+    }
+    if (!sent) {
+      for (const token of Object.values(callbackData)) this.callbacks.delete(token);
+      this.promptedPermissions.delete(id);
+      this.state.pending.delete(id);
+    }
   }
 
   resetDraft(sessionId: string): void {
@@ -681,8 +868,24 @@ export class Bridge {
 
   async onEvent(event: any): Promise<void> {
     const type = event?.type;
-    const props = event?.properties ?? {};
+    const props = event?.properties ?? event?.data ?? event ?? {};
+    const data = props.data ?? props;
     const sid = props.sessionID ?? props.sessionId ?? props.info?.sessionID ?? props.info?.sessionId;
+
+    if (
+      type === "session.next.compaction.started" ||
+      type === "session.next.compaction.ended" ||
+      type === "session.compacted"
+    ) {
+      const compactSid = String(data.sessionID ?? sid ?? "");
+      const compactMid = data.messageID ? String(data.messageID) : undefined;
+      if (compactMid) this.compactionMessages.add(compactMid);
+      if (compactSid) {
+        if (type === "session.next.compaction.started") this.setCompacting(compactSid, compactMid);
+        else this.clearCompacting(compactSid);
+      }
+      return;
+    }
 
     if (
       type === "session.created" ||
@@ -721,36 +924,45 @@ export class Bridge {
     }
 
     if (type === "permission.asked" || type === "permission.v2.asked") {
-      const data = props.data ?? props;
       const permissionSid = data.sessionID ?? props.sessionID ?? sid ?? undefined;
+      const patterns = Array.isArray(data.patterns)
+        ? data.patterns
+        : Array.isArray(data.resources)
+          ? data.resources
+          : [];
+      debug(`permission event ${type} ${JSON.stringify(data)}`);
       writeStatus("permission", undefined, permissionSid);
       if (permissionSid) this.setActiveSession(permissionSid);
-      await this.promptPermission(
-        String(data.id ?? data.requestID ?? props.id ?? ""),
-        String(data.permission ?? props.action ?? props.permission ?? "tool"),
-        Array.isArray(data.patterns)
-          ? data.patterns.map(String)
-          : Array.isArray(data.resources)
-            ? data.resources.map(String)
-            : [],
-      );
+      try {
+        await this.promptPermission(
+          String(data.id ?? data.requestID ?? props.id ?? ""),
+          String(data.permission ?? data.action ?? props.action ?? props.permission ?? "tool"),
+          patterns.map(String),
+        );
+      } catch (error) {
+        debug(`permission event prompt failed: ${String(error)}`);
+      }
       return;
     }
 
-    if (type === "permission.replied") {
-      writeStatus("connected", undefined, sid ?? undefined);
-      const requestId = String(props.requestID ?? props.id ?? "");
+    if (type === "permission.replied" || type === "permission.v2.replied") {
+      const replySid = data.sessionID ?? sid ?? undefined;
+      if (!this.compactingSessions.has(String(replySid ?? ""))) {
+        writeStatus("connected", undefined, replySid);
+      }
+      const requestId = String(data.requestID ?? data.id ?? props.requestID ?? props.id ?? "");
       if (requestId) {
         this.promptedPermissions.delete(requestId);
+        this.forgetCallbacks((entry) => entry.kind === "permission" && entry.requestId === requestId);
         const pending = this.state.pending.get(requestId);
         if (pending) {
           this.state.pending.delete(requestId);
-          pending.resolve(props.reply === "reject" ? "deny" : "allow");
+          pending.resolve(data.reply === "reject" ? "deny" : "allow");
           if (pending.messageId) {
             const label =
-              props.reply === "reject"
+              data.reply === "reject"
                 ? "Rejected"
-                : props.reply === "always"
+                : data.reply === "always"
                   ? "Allowed always"
                   : "Allowed once";
             try {
@@ -764,19 +976,31 @@ export class Bridge {
       return;
     }
 
-    if (type === "question.replied" || type === "question.rejected") {
+    if (
+      type === "question.replied" ||
+      type === "question.rejected" ||
+      type === "question.v2.replied" ||
+      type === "question.v2.rejected"
+    ) {
       writeStatus("connected", undefined, sid ?? undefined);
-      const requestId = String(props.requestID ?? props.id ?? "");
+      const requestId = String(data.requestID ?? data.id ?? props.requestID ?? props.id ?? "");
       const pending = requestId ? this.state.pendingQuestions.get(requestId) : undefined;
       if (pending) {
         const rejected = type === "question.rejected";
-        if (!rejected && Array.isArray(props.answers)) pending.answers = props.answers;
+        if (!rejected && Array.isArray(data.answers)) pending.answers = data.answers;
+        this.forgetCallbacks(
+          (entry) =>
+            (entry.kind === "question" || entry.kind === "question-custom") &&
+            entry.requestID === requestId,
+        );
         const chatId = pending.chatId || this.targetChatId();
         if (chatId) {
           const text = rejected ? "<b>Questions rejected</b>" : this.answerSummary(pending);
           if (pending.messageId) {
             try {
-              await this.tg.editMessageText(chatId, pending.messageId, text);
+              await this.tg.editMessageText(chatId, pending.messageId, text, {
+                reply_markup: { inline_keyboard: [] },
+              });
             } catch {
               await this.tg.sendMessage(chatId, text);
             }
@@ -784,23 +1008,31 @@ export class Bridge {
             await this.tg.sendMessage(chatId, text);
           }
         }
+        if (chatId && pending.customReplyMessageId) {
+          try {
+            await this.tg.deleteMessage(chatId, pending.customReplyMessageId);
+          } catch {
+            // ignore
+          }
+        }
         this.state.pendingQuestions.delete(requestId);
       }
       return;
     }
 
-    if (type === "question.asked") {
+    if (type === "question.asked" || type === "question.v2.asked") {
+      debug(`question event ${type} ${JSON.stringify(data)}`);
       writeStatus("question", undefined, sid ?? undefined);
       if (sid) this.setActiveSession(sid);
       const chatId = this.targetChatId();
       if (sid && chatId) {
         if (!this.activeChatId) this.activeChatId = chatId;
-        const reqId = props.id;
+        const reqId = String(data.id ?? props.id ?? "");
         const pending: PendingQuestion = {
           requestID: reqId,
           sessionID: sid,
           chatId,
-          questions: props.questions ?? [],
+          questions: data.questions ?? props.questions ?? [],
           answers: [],
           current: 0,
         };
@@ -812,6 +1044,7 @@ export class Bridge {
 
     if (type === "message.part.delta") {
       if (sid && sid !== this.state.activeSessionId) return;
+      if (sid && this.compactingSessions.has(sid)) return;
       if (props.field && props.field !== "text") return;
       const partId = String(props.partID ?? props.part?.id ?? "");
       if (!partId || this.partTypes.get(partId) !== "text") return;
@@ -826,6 +1059,7 @@ export class Bridge {
       const part = props.part;
       if (part?.id) this.partTypes.set(String(part.id), String(part.type ?? ""));
       if (sid && sid !== this.state.activeSessionId) return;
+      if (sid && this.compactingSessions.has(sid)) return;
       if (!this.isTextPart(part)) return;
       const messageId = String(part?.messageID ?? props.messageID ?? "");
       if (!this.isAssistantMessage(messageId)) return;
@@ -839,9 +1073,10 @@ export class Bridge {
 
     if (type === "session.idle") {
       const idleSid = sid ?? this.state.activeSessionId;
-      writeStatus("connected", undefined, idleSid ?? undefined);
+      const compacting = idleSid ? this.compactingSessions.has(idleSid) : false;
+      if (!compacting) writeStatus("connected", undefined, idleSid ?? undefined);
       if (idleSid) this.setActiveSession(idleSid);
-      await this.finalizeStream(idleSid ?? "");
+      if (!compacting) await this.finalizeStream(idleSid ?? "");
       this.busy = false;
       await this.flushQueue();
       return;
@@ -969,15 +1204,20 @@ export class Bridge {
   async finalizeStream(sessionId: string): Promise<void> {
     const chatId = this.targetChatId();
     if (!chatId) return;
+    if (sessionId && this.compactingSessions.has(sessionId)) return;
     await this.clearRunning(chatId);
     const drafts = Array.from(this.state.drafts.entries()).filter(
-      ([, draft]) => !sessionId || draft.sessionId === sessionId,
+      ([key, draft]) =>
+        (!sessionId || draft.sessionId === sessionId) && !this.finalizedMessages.has(key),
     );
+    debug(`finalize session=${sessionId} drafts=${drafts.length} awaiting=${this.awaitingFinal}`);
     if (drafts.length === 0 && !this.awaitingFinal) return;
     this.awaitingFinal = false;
 
     let allText = "";
     for (const [key, draft] of drafts) {
+      if (this.finalizedMessages.has(key)) continue;
+      this.finalizedMessages.add(key);
       allText += `${draft.text}\n`;
       await this.sendHtmlChunks(chatId, draft.text, draft.messageId);
       this.state.drafts.delete(key);
@@ -985,6 +1225,7 @@ export class Bridge {
 
     if (drafts.length === 0) {
       let text = "";
+      let lastId = "";
       if (sessionId) {
         try {
           const r = await this.client.session.messages({
@@ -993,8 +1234,14 @@ export class Bridge {
           });
           const msgs = (r as any)?.data ?? r;
           const last = Array.isArray(msgs)
-            ? [...msgs].reverse().find((m: any) => m?.info?.role === "assistant")
+            ? [...msgs].reverse().find(
+                (m: any) =>
+                  m?.info?.role === "assistant" &&
+                  !this.compactionMessages.has(String(m?.info?.id ?? "")) &&
+                  !this.finalizedMessages.has(String(m?.info?.id ?? "")),
+              )
             : null;
+          lastId = String(last?.info?.id ?? "");
           const parts = Array.isArray(last?.parts)
             ? last.parts.filter((p: any) => this.isTextPart(p))
             : [];
@@ -1003,8 +1250,11 @@ export class Bridge {
           // ignore
         }
       }
-      allText = text;
-      await this.sendHtmlChunks(chatId, text);
+      if (lastId) this.finalizedMessages.add(lastId);
+      if (text) {
+        allText = text;
+        await this.sendHtmlChunks(chatId, text);
+      }
     }
 
     await this.sendMediaFiles(chatId, extractMediaRefs(allText));

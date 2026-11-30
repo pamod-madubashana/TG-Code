@@ -3,7 +3,14 @@ import { homedir, platform } from "node:os";
 import { join } from "node:path";
 
 export type BridgeStatus = {
-  status: "connecting" | "connected" | "question" | "permission" | "error" | "disconnected";
+  status:
+    | "connecting"
+    | "connected"
+    | "compacting"
+    | "question"
+    | "permission"
+    | "error"
+    | "disconnected";
   error?: string;
   ts: number;
 };

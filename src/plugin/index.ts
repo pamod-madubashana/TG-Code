@@ -2,8 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 import { Bridge } from "./bridge.js";
-import { debug, writeStatus } from "./debug.js";
-import { ensureDaemon } from "./daemon.js";
+import { debug, writeStatus } from "../shared/debug.js";
+import { ensureDaemon } from "../daemon/client.js";
 import { BridgeState } from "./state.js";
 
 export default async function plugin(input: any, options: any): Promise<any> {

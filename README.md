@@ -4,11 +4,12 @@ Telegram bridge for OpenCode. One long-running Rust daemon owns the Telegram bot
 
 ## Architecture
 
-- `crates/tg-code-daemon/` — Rust daemon. Single `getUpdates` loop, persisted offset, local HTTP + SSE server, topic management, media upload/download, and draft throttling.
-- `src/index.ts` — OpenCode plugin entry. Registers the project with the daemon and subscribes to updates.
-- `src/daemon.ts` — Daemon discovery/spawn and HTTP/SSE client.
-- `src/telegram.ts` — Telegram API wrapper that forwards calls to the daemon.
-- `src/bridge.ts` — Message/command/permission/question handling.
+- `crates/daemon/` — Rust daemon with a single `getUpdates` loop, local HTTP/SSE API, topic management, media handling, and Telegram rate limiting.
+- `src/plugin/` — OpenCode plugin: entry point, bridge, and session state.
+- `src/daemon/` — Daemon discovery/spawn and HTTP/SSE client.
+- `src/telegram/` — Telegram API wrapper and message formatting.
+- `src/shared/` — Shared status/debug helpers.
+- `tui/sidebar/` — TUI sidebar plugin that shows per-session status.
 - `.tg/topic.json` — Per-project topic name, id, and status. The daemon creates a new topic when it is missing or deleted, and reuses open/closed ones.
 
 ## Setup

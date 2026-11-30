@@ -2,15 +2,15 @@
   "name": "tg-code",
   "version": "0.1.0",
   "type": "module",
-  "main": "src/index.ts",
+  "main": "src/plugin/index.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./tui": "./src/tui.tsx"
+    ".": "./src/plugin/index.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build:daemon": "cargo build --release --manifest-path crates/tg-code-daemon/Cargo.toml",
-    "dev:daemon": "cargo run --manifest-path crates/tg-code-daemon/Cargo.toml",
+    "build:daemon": "cargo build --release --manifest-path crates/daemon/Cargo.toml",
+    "dev:daemon": "cargo run --manifest-path crates/daemon/Cargo.toml",
+    "build:tui": "node tui/sidebar/scripts/build.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {
