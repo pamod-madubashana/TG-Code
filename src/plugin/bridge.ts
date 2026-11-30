@@ -125,6 +125,9 @@ export class Bridge {
 
   private clearCompacting(sessionId: string): void {
     this.compactingSessions.delete(sessionId);
+    for (const [messageId, draft] of this.state.drafts) {
+      if (draft.sessionId === sessionId) this.state.drafts.delete(messageId);
+    }
     writeStatus("connected", undefined, sessionId);
   }
 
@@ -166,6 +169,11 @@ export class Bridge {
   }
 
   private async compactSession(sessionId: string): Promise<void> {
+    if (this.v2) {
+      const result = await this.v2.v2.session.compact({ sessionID: sessionId });
+      if (result.error) throw result.error;
+      return;
+    }
     const base = String(this.serverUrl ?? "").replace(/\/$/, "");
     if (!base) throw new Error("server URL unavailable");
     const res = await fetch(`${base}/api/session/${encodeURIComponent(sessionId)}/compact`, { method: "POST" });
@@ -465,7 +473,9 @@ export class Bridge {
         this.setCompacting(sid);
         try {
           await this.compactSession(sid);
-          this.clearCompacting(sid);
+          setTimeout(() => {
+            if (this.compactingSessions.has(sid)) this.clearCompacting(sid);
+          }, 10_000);
         } catch (e) {
           writeStatus("error", describeError(e), sid);
           await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
@@ -521,16 +531,19 @@ export class Bridge {
       await this.tg.sendMessage(chatId, "Could not create session.");
       return;
     }
-    this.busy = true;
-    this.awaitingFinal = true;
-    this.resetDraft(sid);
-    await this.tg.sendChatAction(chatId, "typing");
+    const queued = this.busy && !!this.v2;
+    if (!queued) {
+      this.busy = true;
+      this.awaitingFinal = true;
+      this.resetDraft(sid);
+      await this.tg.sendChatAction(chatId, "typing");
+    }
     try {
       if (this.v2) {
         const result = await this.v2.v2.session.prompt({
           sessionID: sid,
           prompt: toPromptInput(text, extraParts),
-          delivery: "queue",
+          delivery: queued ? "queue" : undefined,
         });
         if (result.error) throw result.error;
       } else {
@@ -542,8 +555,10 @@ export class Bridge {
         });
       }
     } catch (e) {
-      this.busy = false;
-      this.awaitingFinal = false;
+      if (!queued) {
+        this.busy = false;
+        this.awaitingFinal = false;
+      }
       await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
     }
   }
@@ -884,11 +899,7 @@ export class Bridge {
     ) {
       const compactSid = String(data.sessionID ?? sid ?? "");
       const compactMid = data.messageID ? String(data.messageID) : undefined;
-      if (compactMid) this.compactionMessages.add(compactMid);
-      if (compactSid) {
-        if (type === "session.next.compaction.started") this.setCompacting(compactSid, compactMid);
-        else this.clearCompacting(compactSid);
-      }
+      if (compactSid) this.setCompacting(compactSid, compactMid);
       return;
     }
 
@@ -923,7 +934,11 @@ export class Bridge {
       if (status?.type === "busy" || status?.type === "retry") this.busy = true;
       if (status?.type === "idle") {
         this.busy = false;
-        if (sid) await this.finalizeStream(sid);
+        if (sid && this.compactingSessions.has(sid)) {
+          this.clearCompacting(sid);
+        } else if (sid) {
+          await this.finalizeStream(sid);
+        }
       }
     }
 
@@ -1078,9 +1093,13 @@ export class Bridge {
     if (type === "session.idle") {
       const idleSid = sid ?? this.state.activeSessionId;
       const compacting = idleSid ? this.compactingSessions.has(idleSid) : false;
-      if (!compacting) writeStatus("connected", undefined, idleSid ?? undefined);
+      if (compacting && idleSid) {
+        this.clearCompacting(idleSid);
+      } else {
+        writeStatus("connected", undefined, idleSid ?? undefined);
+        if (idleSid) await this.finalizeStream(idleSid);
+      }
       if (idleSid) this.setActiveSession(idleSid);
-      if (!compacting) await this.finalizeStream(idleSid ?? "");
       this.busy = false;
       return;
     }
@@ -1117,6 +1136,7 @@ export class Bridge {
     if (!delta) return;
     const chatId = this.targetChatId();
     if (!chatId || !sessionId) return;
+    if (!this.awaitingFinal && !this.state.drafts.has(messageId)) return;
     let draft = this.state.drafts.get(messageId);
     if (!draft) {
       draft = { chatId, sessionId, text: "", lastEdit: 0 };
@@ -1134,6 +1154,7 @@ export class Bridge {
   private async setStreamText(messageId: string, text: string, sessionId: string): Promise<void> {
     const chatId = this.targetChatId();
     if (!chatId || !sessionId) return;
+    if (!this.awaitingFinal && !this.state.drafts.has(messageId)) return;
     let draft = this.state.drafts.get(messageId);
     if (!draft) {
       draft = { chatId, sessionId, text, lastEdit: 0 };
