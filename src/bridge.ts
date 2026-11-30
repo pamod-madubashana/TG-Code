@@ -59,6 +59,7 @@ export class Bridge {
   private promptQueue: QueuedPrompt[] = [];
   private assistantMessages = new Set<string>();
   private userMessages = new Set<string>();
+  private partTypes = new Map<string, string>();
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
@@ -81,6 +82,25 @@ export class Bridge {
     if (!messageId || this.userMessages.has(messageId)) return false;
     this.assistantMessages.add(messageId);
     return true;
+  }
+
+  private isTextPart(part: any): boolean {
+    if (!part || part.type !== "text" || part.ignored || part.synthetic) return false;
+    const meta = part.metadata;
+    if (meta?.kind === "reasoning" || meta?.type === "reasoning" || meta?.thinking === true) {
+      return false;
+    }
+    return true;
+  }
+
+  private sessionIdOf(input: any): string | undefined {
+    return (
+      input?.sessionID ??
+      input?.sessionId ??
+      input?.session?.id ??
+      input?.session?.ID ??
+      undefined
+    );
   }
 
   private async compactSession(sessionId: string): Promise<void> {
@@ -226,7 +246,7 @@ export class Bridge {
           pending.resolve(reply === "reject" ? "deny" : "allow");
           this.state.pending.delete(permId);
         }
-        writeStatus("connected");
+        writeStatus("connected", undefined, this.state.activeSessionId ?? undefined);
         await this.tg.answerCallbackQuery(cq.id, "Recorded");
         await this.tg.editMessageText(chatId, cq.message!.message_id, `${escapeHtml(cq.message?.text ?? "")}\n\nResolved: ${decision}`);
       } else if (data.startsWith("sess:")) {
@@ -269,7 +289,7 @@ export class Bridge {
               await this.tg.sendMessage(chatId, summary);
             }
             this.state.pendingQuestions.delete(reqId);
-            writeStatus("connected");
+            writeStatus("connected", undefined, pending.sessionID);
           }
         }
       }
@@ -632,11 +652,12 @@ export class Bridge {
     output: { status: "ask" | "deny" | "allow" },
   ): Promise<void> {
     const id = String(input?.id ?? input?.requestID ?? "");
+    const statusSid = this.sessionIdOf(input) ?? this.state.activeSessionId ?? undefined;
     if (!id) {
       output.status = "ask";
       return;
     }
-    writeStatus("permission");
+    writeStatus("permission", undefined, statusSid);
     const patterns = Array.isArray(input?.patterns)
       ? input.patterns
       : Array.isArray(input?.resources)
@@ -654,7 +675,7 @@ export class Bridge {
     );
     const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 60_000));
     const result = await Promise.race([decision, timeout]);
-    writeStatus("connected");
+    writeStatus("connected", undefined, statusSid);
     output.status = result === "allow" ? "allow" : result === "deny" ? "deny" : "ask";
   }
 
@@ -700,9 +721,10 @@ export class Bridge {
     }
 
     if (type === "permission.asked" || type === "permission.v2.asked") {
-      writeStatus("permission");
       const data = props.data ?? props;
-      if (data.sessionID ?? props.sessionID) this.setActiveSession(data.sessionID ?? props.sessionID);
+      const permissionSid = data.sessionID ?? props.sessionID ?? sid ?? undefined;
+      writeStatus("permission", undefined, permissionSid);
+      if (permissionSid) this.setActiveSession(permissionSid);
       await this.promptPermission(
         String(data.id ?? data.requestID ?? props.id ?? ""),
         String(data.permission ?? props.action ?? props.permission ?? "tool"),
@@ -716,7 +738,7 @@ export class Bridge {
     }
 
     if (type === "permission.replied") {
-      writeStatus("connected");
+      writeStatus("connected", undefined, sid ?? undefined);
       const requestId = String(props.requestID ?? props.id ?? "");
       if (requestId) {
         this.promptedPermissions.delete(requestId);
@@ -743,7 +765,7 @@ export class Bridge {
     }
 
     if (type === "question.replied" || type === "question.rejected") {
-      writeStatus("connected");
+      writeStatus("connected", undefined, sid ?? undefined);
       const requestId = String(props.requestID ?? props.id ?? "");
       const pending = requestId ? this.state.pendingQuestions.get(requestId) : undefined;
       if (pending) {
@@ -768,7 +790,7 @@ export class Bridge {
     }
 
     if (type === "question.asked") {
-      writeStatus("question");
+      writeStatus("question", undefined, sid ?? undefined);
       if (sid) this.setActiveSession(sid);
       const chatId = this.targetChatId();
       if (sid && chatId) {
@@ -791,6 +813,8 @@ export class Bridge {
     if (type === "message.part.delta") {
       if (sid && sid !== this.state.activeSessionId) return;
       if (props.field && props.field !== "text") return;
+      const partId = String(props.partID ?? props.part?.id ?? "");
+      if (!partId || this.partTypes.get(partId) !== "text") return;
       const messageId = String(props.messageID ?? props.part?.messageID ?? "");
       if (this.isAssistantMessage(messageId) && typeof props.delta === "string") {
         await this.streamDelta(messageId, props.delta, sid ?? this.state.activeSessionId ?? "");
@@ -800,8 +824,9 @@ export class Bridge {
 
     if (type === "message.part.updated") {
       const part = props.part;
+      if (part?.id) this.partTypes.set(String(part.id), String(part.type ?? ""));
       if (sid && sid !== this.state.activeSessionId) return;
-      if (part?.type !== "text" || part?.ignored || part?.synthetic) return;
+      if (!this.isTextPart(part)) return;
       const messageId = String(part?.messageID ?? props.messageID ?? "");
       if (!this.isAssistantMessage(messageId)) return;
       if (typeof props.delta === "string" && props.delta) {
@@ -814,6 +839,7 @@ export class Bridge {
 
     if (type === "session.idle") {
       const idleSid = sid ?? this.state.activeSessionId;
+      writeStatus("connected", undefined, idleSid ?? undefined);
       if (idleSid) this.setActiveSession(idleSid);
       await this.finalizeStream(idleSid ?? "");
       this.busy = false;
@@ -822,6 +848,7 @@ export class Bridge {
     }
 
     if (type === "session.error") {
+      writeStatus("error", describeError(props.error ?? "Unknown error"), sid ?? undefined);
       if (!sid || sid === this.state.activeSessionId) {
         const chatId = this.targetChatId();
         if (chatId) {
@@ -838,7 +865,7 @@ export class Bridge {
 
   private async renderDraft(draft: DraftState, force = false): Promise<void> {
     const now = Date.now();
-    if (!force && now - draft.lastEdit < 150) return;
+    if (!force && now - draft.lastEdit < 1000) return;
     draft.lastEdit = now;
     if (!draft.messageId) {
       draft.messageId = await this.tg.sendMessagePlain(draft.chatId, draft.text || "…");
@@ -968,8 +995,10 @@ export class Bridge {
           const last = Array.isArray(msgs)
             ? [...msgs].reverse().find((m: any) => m?.info?.role === "assistant")
             : null;
-          text =
-            last?.parts?.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n") ?? "";
+          const parts = Array.isArray(last?.parts)
+            ? last.parts.filter((p: any) => this.isTextPart(p))
+            : [];
+          text = parts.map((p: any) => String(p.text ?? "")).join("\n");
         } catch {
           // ignore
         }

@@ -6,7 +6,7 @@ import { setProp as _$setProp } from "@opentui/solid";
 import { createElement as _$createElement } from "@opentui/solid";
 /** @jsxImportSource @opentui/solid */
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { createSignal } from "solid-js";
@@ -16,9 +16,21 @@ function configDir() {
   }
   return join(homedir(), ".config", "tg-code");
 }
-function readStatus() {
+function mark(message) {
   try {
-    return JSON.parse(readFileSync(join(configDir(), "status.json"), "utf8"));
+    const dir = configDir();
+    mkdirSync(dir, {
+      recursive: true
+    });
+    writeFileSync(join(dir, "tui-debug.log"), `${new Date().toISOString()} ${message}\n`, {
+      flag: "a"
+    });
+  } catch {}
+}
+function readStatus(sessionId) {
+  try {
+    const file = JSON.parse(readFileSync(join(configDir(), "status.json"), "utf8"));
+    return (sessionId ? file.sessions?.[sessionId] : file.plugin) ?? null;
   } catch {
     return null;
   }
@@ -36,12 +48,14 @@ async function healthy() {
   }
 }
 const tui = async api => {
+  mark("loaded");
   const [version, setVersion] = createSignal(0);
-  let current = readStatus();
+  let currentSessionId = "";
+  let current = null;
   let lastErrorTs = 0;
   let lastToast = 0;
-  const refresh = async () => {
-    const stored = readStatus();
+  const refresh = async sessionId => {
+    const stored = readStatus(sessionId);
     let next = stored;
     if (stored?.status === "connected" && !(await healthy())) {
       next = {
@@ -79,24 +93,28 @@ const tui = async api => {
       message
     });
   };
-  void refresh();
-  const timer = setInterval(() => void refresh(), 3000);
+  void refresh(currentSessionId);
+  const timer = setInterval(() => void refresh(currentSessionId), 3000);
+  const dispose = () => clearInterval(timer);
   try {
-    api.lifecycle?.onDispose?.(() => clearInterval(timer));
-  } catch {
-    // ignore
-  }
+    api.lifecycle?.onDispose?.(dispose);
+  } catch {}
   api.slots.register({
     order: 150,
     slots: {
-      sidebar_content: () => {
+      sidebar_content: (_ctx, props) => {
+        const nextSessionId = props.session_id ?? "";
+        if (nextSessionId !== currentSessionId) {
+          currentSessionId = nextSessionId;
+          void refresh(currentSessionId);
+        }
         version();
         const state = current?.status ?? "offline";
         const label = state === "question" ? "question" : state === "permission" ? "permission" : state === "connected" ? "connected" : state === "connecting" ? "connecting…" : state === "error" ? "error" : "offline";
-        const theme = api.theme.current;
-        const activeColor = state === "error" ? theme.error : state === "question" ? theme.warning : state === "permission" ? theme.accent : theme.success;
-        const dotColor = activeColor;
-        const labelColor = state === "connected" ? theme.textMuted : activeColor;
+        const theme = api.theme?.current ?? api.theme;
+        const color = name => theme?.[name];
+        const activeColor = state === "connected" ? color("success") : state === "question" ? color("warning") : state === "permission" ? color("accent") : state === "connecting" ? color("warning") : color("error");
+        const labelColor = state === "connected" ? color("textMuted") : activeColor;
         return (() => {
           var _el$ = _$createElement("box"),
             _el$2 = _$createElement("text"),
@@ -112,14 +130,14 @@ const tui = async api => {
           _$setProp(_el$4, "flexDirection", "row");
           _$insertNode(_el$5, _$createTextNode(`• `));
           _$setProp(_el$5, "style", {
-            fg: dotColor
+            fg: activeColor
           });
           _$setProp(_el$7, "style", {
             fg: labelColor
           });
           _$insert(_el$7, label);
           _$effect(_$p => _$setProp(_el$2, "style", {
-            fg: theme.text
+            fg: color("text")
           }, _$p));
           return _el$;
         })();
