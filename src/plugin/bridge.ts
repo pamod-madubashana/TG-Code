@@ -40,9 +40,14 @@ function mimeOf(name: string): string {
   return map[ext] ?? "application/octet-stream";
 }
 
-interface QueuedPrompt {
-  chatId: number;
-  parts: any[];
+function toPromptInput(text: string, parts: any[]): { text: string; files?: Array<{ uri: string; name?: string }> } {
+  const files = parts
+    .filter((part) => part?.type === "file" && typeof part.url === "string")
+    .map((part) => ({ uri: String(part.url), name: part.filename ? String(part.filename) : undefined }));
+  return {
+    text: text || "See attached file.",
+    files: files.length ? files : undefined,
+  };
 }
 
 type CallbackEntry =
@@ -64,7 +69,6 @@ export class Bridge {
   private lastEventErrorLog = 0;
   private busy = false;
   private awaitingFinal = false;
-  private promptQueue: QueuedPrompt[] = [];
   private assistantMessages = new Set<string>();
   private finalizedMessages = new Set<string>();
   private userMessages = new Set<string>();
@@ -511,35 +515,35 @@ export class Bridge {
     if (!this.state.activeSessionId) {
       await this.handleNewSession(chatId, false);
     }
-    const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
-    this.promptQueue.push({ chatId, parts });
-    await this.flushQueue();
-  }
-
-  private async flushQueue(): Promise<void> {
-    if (this.busy || this.promptQueue.length === 0) return;
-    const next = this.promptQueue.shift()!;
     const sid = this.state.activeSessionId;
     if (!sid) {
-      await this.tg.sendMessage(next.chatId, "Could not create session.");
-      await this.flushQueue();
+      await this.tg.sendMessage(chatId, "Could not create session.");
       return;
     }
     this.busy = true;
     this.awaitingFinal = true;
     this.resetDraft(sid);
-    await this.tg.sendChatAction(next.chatId, "typing");
+    await this.tg.sendChatAction(chatId, "typing");
     try {
-      await this.client.session.promptAsync({
-        path: { id: sid },
-        query: { directory: this.state.config.directory },
-        body: { parts: next.parts },
-      });
+      if (this.v2) {
+        const result = await this.v2.v2.session.prompt({
+          sessionID: sid,
+          prompt: toPromptInput(text, extraParts),
+          delivery: "queue",
+        });
+        if (result.error) throw result.error;
+      } else {
+        const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
+        await this.client.session.promptAsync({
+          path: { id: sid },
+          query: { directory: this.state.config.directory },
+          body: { parts },
+        });
+      }
     } catch (e) {
       this.busy = false;
       this.awaitingFinal = false;
-      await this.tg.sendMessage(next.chatId, `❌ ${escapeHtml(describeError(e))}`);
-      await this.flushQueue();
+      await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
     }
   }
 
@@ -919,7 +923,6 @@ export class Bridge {
       if (status?.type === "idle") {
         this.busy = false;
         if (sid) await this.finalizeStream(sid);
-        await this.flushQueue();
       }
     }
 
@@ -1078,7 +1081,6 @@ export class Bridge {
       if (idleSid) this.setActiveSession(idleSid);
       if (!compacting) await this.finalizeStream(idleSid ?? "");
       this.busy = false;
-      await this.flushQueue();
       return;
     }
 
@@ -1093,7 +1095,6 @@ export class Bridge {
         }
         this.busy = false;
         this.awaitingFinal = false;
-        await this.flushQueue();
       }
     }
   }
