@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,13 +39,46 @@ function updateConfig(name, update) {
   console.log(`  updated ${name}`);
 }
 
+async function downloadLatestBinary() {
+  if (process.arch !== "x64") return false;
+  const isWin = platform() === "win32";
+  const arch = "x86_64";
+  const asset = isWin ? `tg-code-daemon-windows-${arch}.zip` : `tg-code-daemon-linux-${arch}.tar.gz`;
+  const url = `https://github.com/pamod-madubashana/TG-Code/releases/latest/download/${asset}`;
+  console.log(`  downloading ${asset}...`);
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const targetDir = join(root, "target", "release");
+    mkdirSync(targetDir, { recursive: true });
+    const tmp = join(targetDir, asset);
+    writeFileSync(tmp, buf);
+    if (isWin) {
+      execFileSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -LiteralPath '${tmp}' -DestinationPath '${targetDir}' -Force`], { stdio: "inherit" });
+    } else {
+      execFileSync("tar", ["-xzf", tmp, "-C", targetDir], { stdio: "inherit" });
+    }
+    if (!isWin) execFileSync("chmod", ["+x", binPath]);
+    return existsSync(binPath);
+  } catch (e) {
+    console.log(`  download failed: ${e.message}`);
+    return false;
+  }
+}
+
 console.log("TG-Code install");
 console.log(`  repo: ${root}`);
 console.log(`  config: ${configDir}`);
 
 if (!envBin && !existsSync(binPath)) {
-  console.log("  building daemon (cargo build --release)...");
-  execFileSync("cargo", ["build", "--release"], { cwd: root, stdio: "inherit" });
+  const downloaded = await downloadLatestBinary();
+  if (!downloaded) {
+    console.log("  building daemon (cargo build --release)...");
+    execFileSync("cargo", ["build", "--release"], { cwd: root, stdio: "inherit" });
+  } else {
+    console.log("  downloaded daemon binary");
+  }
 } else if (envBin) {
   console.log(`  using daemon binary from TG_CODE_DAEMON_BIN: ${envBin}`);
 }
