@@ -50,7 +50,7 @@ if (!existsSync(binPath)) {
 console.log("  building TUI plugin...");
 execFileSync(
   process.execPath,
-  [join(root, "tui", "tg-code", "scripts", "build.mjs")],
+  [join(root, "tui", "sidebar", "scripts", "build.mjs")],
   { cwd: root, stdio: "inherit" },
 );
 
@@ -73,11 +73,11 @@ updateConfig("opencode.json", (text) =>
 );
 
 updateConfig("tui.jsonc", (text) =>
-  ensureArrayEntry(text, "plugin", "tui/tg-code", `file:///${join(root, "tui", "tg-code").replace(/\\/g, "/")}`),
+  ensureArrayEntry(text, "plugin", "tui/sidebar", `file:///${join(root, "tui", "sidebar").replace(/\\/g, "/")}`),
 );
 
 updateConfig("tui.json", (text) =>
-  ensureArrayEntry(text, "plugin", "tui/tg-code", `file:///${join(root, "tui", "tg-code").replace(/\\/g, "/")}`),
+  ensureArrayEntry(text, "plugin", "tui/sidebar", `file:///${join(root, "tui", "sidebar").replace(/\\/g, "/")}`),
 );
 
 if (!process.env.TELEGRAM_BOT_TOKEN) {
