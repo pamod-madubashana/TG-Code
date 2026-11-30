@@ -23,6 +23,20 @@
 - `tui/sidebar/` — TUI sidebar plugin that shows per-session status.
 - `.tg/topic.json` — Per-project topic name, id, and status. The daemon creates a new topic when it is missing or deleted, and reuses open/closed ones.
 
+## Install via AI agent
+
+Copy this prompt into your AI coding agent:
+
+```text
+Install TG-Code from https://github.com/pamod-madubashana/TG-Code into this environment:
+1. Clone the repository to a suitable location and cd into it.
+2. Run `npm install`.
+3. Run `npm run install:plugin` (builds the Rust daemon and TUI plugin, then registers plugin entries in ~/.config/opencode/opencode.jsonc and ~/.config/opencode/tui.jsonc; honor OPENCODE_CONFIG_DIR if set).
+4. Ensure these environment variables are configured: TELEGRAM_BOT_TOKEN (required), TELEGRAM_ALLOWED_USERS, TELEGRAM_GROUP_ID, and optionally TG_CODE_DAEMON_BIN.
+5. Restart OpenCode.
+6. Verify with `npm run typecheck` and `cargo build --release`.
+```
+
 ## Setup
 
 Install from the repo root:
