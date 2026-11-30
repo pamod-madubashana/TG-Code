@@ -148,7 +148,7 @@ export async function daemonRequest(
       "x-tg-code-token": conn.token,
       ...(init.headers ?? {}),
     },
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(60_000),
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => "");

@@ -1,4 +1,4 @@
-import type { DaemonConnection } from "./daemon.js";
+import type { DaemonConnection } from "../daemon/client.js";
 
 export interface TGConfig {
   token: string;
@@ -24,6 +24,8 @@ export interface PendingQuestion {
   answers: string[][];
   current: number;
   messageId?: number;
+  customReplyMessageId?: number;
+  awaitingCustom?: boolean;
 }
 
 export interface DraftState {

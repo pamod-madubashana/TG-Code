@@ -1,4 +1,4 @@
-import { daemonJson, daemonRequest, type DaemonConnection } from "./daemon.js";
+import { daemonJson, daemonRequest, type DaemonConnection } from "../daemon/client.js";
 
 const API_METHODS = new Set([
   "sendMessage",
@@ -19,6 +19,7 @@ export interface TGUpdate {
     caption?: string;
     from?: { id: number };
     message_thread_id?: number;
+    reply_to_message?: { message_id: number };
     photo?: { file_id: string; width: number; height: number }[];
     document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
   };
