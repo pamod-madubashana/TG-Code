@@ -24,7 +24,6 @@ export interface PendingQuestion {
   answers: string[][];
   current: number;
   messageId?: number;
-  customReplyMessageId?: number;
   awaitingCustom?: boolean;
 }
 
