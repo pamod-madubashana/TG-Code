@@ -571,26 +571,14 @@ export class Bridge {
       await this.tg.sendChatAction(chatId, "typing");
     }
     try {
-      if (this.v2) {
-        await this.selectTuiSession(sid);
-        const result = await this.v2.v2.session.prompt(
-          {
-            sessionID: sid,
-            prompt: toPromptInput(text, extraParts),
-            delivery: queued ? "queue" : undefined,
-          },
-          this.v2Options(),
-        );
-        if (result.error) throw result.error;
-        debug(`prompt accepted sid=${sid} queued=${queued}`);
-      } else {
-        const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
-        await this.client.session.promptAsync({
-          path: { id: sid },
-          query: { directory: this.state.config.directory },
-          body: { parts },
-        });
-      }
+      await this.selectTuiSession(sid);
+      const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
+      await this.client.session.promptAsync({
+        path: { id: sid },
+        query: { directory: this.state.config.directory },
+        body: { parts },
+      });
+      debug(`prompt accepted sid=${sid} queued=${queued}`);
     } catch (e) {
       if (!queued) {
         this.busy = false;
