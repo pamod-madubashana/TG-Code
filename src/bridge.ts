@@ -38,6 +38,11 @@ function mimeOf(name: string): string {
   return map[ext] ?? "application/octet-stream";
 }
 
+interface QueuedPrompt {
+  chatId: number;
+  parts: any[];
+}
+
 export class Bridge {
   client: any;
   state: BridgeState;
@@ -49,12 +54,33 @@ export class Bridge {
   private unsubscribe: (() => void) | null = null;
   private promptedPermissions = new Set<string>();
   private lastEventErrorLog = 0;
+  private busy = false;
+  private awaitingFinal = false;
+  private promptQueue: QueuedPrompt[] = [];
+  private assistantMessages = new Set<string>();
+  private userMessages = new Set<string>();
 
   constructor(client: any, state: BridgeState, serverUrl: any) {
     this.client = client;
     this.state = state;
     this.tg = new Telegram(state.conn, state.config.token);
     this.serverUrl = serverUrl;
+  }
+
+  private targetChatId(): number | null {
+    return this.activeChatId ?? this.state.config.groupId ?? null;
+  }
+
+  private setActiveSession(sessionId?: string): void {
+    if (!sessionId || sessionId === this.state.activeSessionId) return;
+    this.state.activeSessionId = sessionId;
+    this.resetDraft(sessionId);
+  }
+
+  private isAssistantMessage(messageId?: string): boolean {
+    if (!messageId || this.userMessages.has(messageId)) return false;
+    this.assistantMessages.add(messageId);
+    return true;
   }
 
   private async compactSession(sessionId: string): Promise<void> {
@@ -377,28 +403,40 @@ export class Bridge {
   }
 
   async runPrompt(chatId: number, text: string, extraParts: any[] = []): Promise<void> {
+    this.activeChatId = chatId;
     if (!this.state.activeSessionId) {
       await this.handleNewSession(chatId, false);
     }
+    const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
+    this.promptQueue.push({ chatId, parts });
+    await this.flushQueue();
+  }
+
+  private async flushQueue(): Promise<void> {
+    if (this.busy || this.promptQueue.length === 0) return;
+    const next = this.promptQueue.shift()!;
     const sid = this.state.activeSessionId;
     if (!sid) {
-      await this.tg.sendMessage(chatId, "Could not create session.");
+      await this.tg.sendMessage(next.chatId, "Could not create session.");
+      await this.flushQueue();
       return;
     }
+    this.busy = true;
+    this.awaitingFinal = true;
     this.resetDraft(sid);
-    await this.tg.sendChatAction(chatId, "typing");
-    const parts = [{ type: "text", text: text || "See attached file." }, ...extraParts];
+    await this.tg.sendChatAction(next.chatId, "typing");
     try {
       await this.client.session.promptAsync({
         path: { id: sid },
         query: { directory: this.state.config.directory },
-        body: { parts },
+        body: { parts: next.parts },
       });
     } catch (e) {
-      await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(e))}`);
-      return;
+      this.busy = false;
+      this.awaitingFinal = false;
+      await this.tg.sendMessage(next.chatId, `❌ ${escapeHtml(describeError(e))}`);
+      await this.flushQueue();
     }
-    this.runningMessageId = await this.tg.sendMessage(chatId, "⏳ Running…");
   }
 
   private async clearRunning(chatId: number): Promise<void> {
@@ -556,12 +594,14 @@ export class Bridge {
     if (!id) return;
     const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
     if (!chatId) return;
-    if (!this.state.pending.has(id)) {
-      this.state.pending.set(id, {
+    let pending = this.state.pending.get(id);
+    if (!pending) {
+      pending = {
         resolve: (status) => onDecision?.(status),
         chatId,
         messageId: 0,
-      });
+      };
+      this.state.pending.set(id, pending);
     }
     if (this.promptedPermissions.has(id)) return;
     this.promptedPermissions.add(id);
@@ -570,7 +610,7 @@ export class Bridge {
       `<b>${escapeHtml(name || "tool")}</b>`,
       ...patterns.map((p) => `<code>${escapeHtml(p)}</code>`),
     ].join("\n");
-    await this.tg.sendMessage(chatId, msg, {
+    pending.messageId = await this.tg.sendMessage(chatId, msg, {
       reply_markup: {
         inline_keyboard: [[
           { text: "Allow once", callback_data: `${this.state.clientId}|perm:allow:${id}` },
@@ -582,7 +622,9 @@ export class Bridge {
   }
 
   resetDraft(sessionId: string): void {
-    this.state.drafts.clear();
+    for (const [messageId, draft] of this.state.drafts) {
+      if (draft.sessionId === sessionId) this.state.drafts.delete(messageId);
+    }
   }
 
   async onPermissionAsk(
@@ -618,10 +660,49 @@ export class Bridge {
 
   async onEvent(event: any): Promise<void> {
     const type = event?.type;
+    const props = event?.properties ?? {};
+    const sid = props.sessionID ?? props.sessionId ?? props.info?.sessionID ?? props.info?.sessionId;
+
+    if (
+      type === "session.created" ||
+      type === "session.updated" ||
+      type === "message.updated" ||
+      type === "session.status" ||
+      type === "message.part.updated" ||
+      type === "message.part.delta"
+    ) {
+      if (sid && !props.info?.parentID && !props.info?.parentId) this.setActiveSession(sid);
+    }
+
+    if (type === "message.updated") {
+      const info = props.info ?? props.message?.info ?? props.message;
+      const messageId = info?.id ?? props.messageID;
+      if (messageId) {
+        if (info?.role === "user") {
+          this.userMessages.add(String(messageId));
+          this.assistantMessages.delete(String(messageId));
+          this.state.drafts.delete(String(messageId));
+        } else if (info?.role === "assistant") {
+          this.assistantMessages.add(String(messageId));
+          this.userMessages.delete(String(messageId));
+        }
+      }
+    }
+
+    if (type === "session.status") {
+      const status = props.status;
+      if (status?.type === "busy" || status?.type === "retry") this.busy = true;
+      if (status?.type === "idle") {
+        this.busy = false;
+        if (sid) await this.finalizeStream(sid);
+        await this.flushQueue();
+      }
+    }
+
     if (type === "permission.asked" || type === "permission.v2.asked") {
       writeStatus("permission");
-      const props = event?.properties ?? {};
       const data = props.data ?? props;
+      if (data.sessionID ?? props.sessionID) this.setActiveSession(data.sessionID ?? props.sessionID);
       await this.promptPermission(
         String(data.id ?? data.requestID ?? props.id ?? ""),
         String(data.permission ?? props.action ?? props.permission ?? "tool"),
@@ -633,20 +714,64 @@ export class Bridge {
       );
       return;
     }
-    if (type === "session.created") {
-      const id = event?.properties?.info?.id ?? event?.properties?.sessionID;
-      if (id && !this.state.activeSessionId) this.state.activeSessionId = id;
-    }
-    if (type === "permission.replied" || type === "question.replied") {
+
+    if (type === "permission.replied") {
       writeStatus("connected");
+      const requestId = String(props.requestID ?? props.id ?? "");
+      if (requestId) {
+        this.promptedPermissions.delete(requestId);
+        const pending = this.state.pending.get(requestId);
+        if (pending) {
+          this.state.pending.delete(requestId);
+          pending.resolve(props.reply === "reject" ? "deny" : "allow");
+          if (pending.messageId) {
+            const label =
+              props.reply === "reject"
+                ? "Rejected"
+                : props.reply === "always"
+                  ? "Allowed always"
+                  : "Allowed once";
+            try {
+              await this.tg.editMessageText(pending.chatId, pending.messageId, `<b>Permission ${label}</b>`);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      return;
     }
+
+    if (type === "question.replied" || type === "question.rejected") {
+      writeStatus("connected");
+      const requestId = String(props.requestID ?? props.id ?? "");
+      const pending = requestId ? this.state.pendingQuestions.get(requestId) : undefined;
+      if (pending) {
+        const rejected = type === "question.rejected";
+        if (!rejected && Array.isArray(props.answers)) pending.answers = props.answers;
+        const chatId = pending.chatId || this.targetChatId();
+        if (chatId) {
+          const text = rejected ? "<b>Questions rejected</b>" : this.answerSummary(pending);
+          if (pending.messageId) {
+            try {
+              await this.tg.editMessageText(chatId, pending.messageId, text);
+            } catch {
+              await this.tg.sendMessage(chatId, text);
+            }
+          } else {
+            await this.tg.sendMessage(chatId, text);
+          }
+        }
+        this.state.pendingQuestions.delete(requestId);
+      }
+      return;
+    }
+
     if (type === "question.asked") {
       writeStatus("question");
-      const props = event?.properties;
-      const sid = props?.sessionID;
-      const chatId = this.activeChatId ?? this.state.config.groupId ?? null;
+      if (sid) this.setActiveSession(sid);
+      const chatId = this.targetChatId();
       if (sid && chatId) {
-        if (!this.state.activeSessionId) this.state.activeSessionId = sid;
         if (!this.activeChatId) this.activeChatId = chatId;
         const reqId = props.id;
         const pending: PendingQuestion = {
@@ -662,43 +787,120 @@ export class Bridge {
       }
       return;
     }
-    if (type === "message.part.updated") {
-      const part = event?.properties?.part;
-      const delta = event?.properties?.delta;
-      if (part?.type === "text" && part?.sessionID === this.state.activeSessionId && delta) {
-        await this.streamDelta(part.messageID, delta);
+
+    if (type === "message.part.delta") {
+      if (sid && sid !== this.state.activeSessionId) return;
+      if (props.field && props.field !== "text") return;
+      const messageId = String(props.messageID ?? props.part?.messageID ?? "");
+      if (this.isAssistantMessage(messageId) && typeof props.delta === "string") {
+        await this.streamDelta(messageId, props.delta, sid ?? this.state.activeSessionId ?? "");
       }
+      return;
     }
+
+    if (type === "message.part.updated") {
+      const part = props.part;
+      if (sid && sid !== this.state.activeSessionId) return;
+      if (part?.type !== "text" || part?.ignored || part?.synthetic) return;
+      const messageId = String(part?.messageID ?? props.messageID ?? "");
+      if (!this.isAssistantMessage(messageId)) return;
+      if (typeof props.delta === "string" && props.delta) {
+        await this.streamDelta(messageId, props.delta, sid ?? this.state.activeSessionId ?? "");
+      } else {
+        await this.setStreamText(messageId, String(part?.text ?? ""), sid ?? this.state.activeSessionId ?? "");
+      }
+      return;
+    }
+
     if (type === "session.idle") {
-      const sid = event?.properties?.sessionID;
-      if (sid && sid === this.state.activeSessionId) await this.finalizeStream(sid);
+      const idleSid = sid ?? this.state.activeSessionId;
+      if (idleSid) this.setActiveSession(idleSid);
+      await this.finalizeStream(idleSid ?? "");
+      this.busy = false;
+      await this.flushQueue();
+      return;
     }
+
     if (type === "session.error") {
-      const sid = event?.properties?.sessionID;
       if (!sid || sid === this.state.activeSessionId) {
-        if (this.activeChatId) {
-          await this.clearRunning(this.activeChatId);
-          const err = event?.properties?.error ?? "Unknown error";
-          await this.tg.sendMessage(this.activeChatId, `❌ ${escapeHtml(describeError(err))}`);
+        const chatId = this.targetChatId();
+        if (chatId) {
+          await this.clearRunning(chatId);
+          const err = props.error ?? "Unknown error";
+          await this.tg.sendMessage(chatId, `❌ ${escapeHtml(describeError(err))}`);
         }
+        this.busy = false;
+        this.awaitingFinal = false;
+        await this.flushQueue();
       }
     }
   }
 
-  async streamDelta(messageId: string, delta: string): Promise<void> {
-    const chatId = this.activeChatId;
-    if (!chatId) return;
+  private async renderDraft(draft: DraftState, force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && now - draft.lastEdit < 150) return;
+    draft.lastEdit = now;
+    if (!draft.messageId) {
+      draft.messageId = await this.tg.sendMessagePlain(draft.chatId, draft.text || "…");
+      return;
+    }
+    const visible =
+      draft.text.length > 3900 ? `${draft.text.slice(-3899)}…` : draft.text || "…";
+    await this.tg.editMessageTextPlain(draft.chatId, draft.messageId, visible);
+  }
+
+  async streamDelta(messageId: string, delta: string, sessionId: string): Promise<void> {
+    if (!delta) return;
+    const chatId = this.targetChatId();
+    if (!chatId || !sessionId) return;
     let draft = this.state.drafts.get(messageId);
     if (!draft) {
-      draft = { chatId, draftId: this.state.draftCounter++, text: "" };
+      draft = { chatId, sessionId, text: "", lastEdit: 0 };
       this.state.drafts.set(messageId, draft);
     }
     draft.text += delta;
     if (!this.state.config.stream) return;
     try {
-      await this.tg.draftAppend(messageId, chatId, draft.draftId, delta);
+      await this.renderDraft(draft);
     } catch (error) {
-      console.error("TG-Code: draft append failed", error);
+      console.error("TG-Code: stream edit failed", error);
+    }
+  }
+
+  private async setStreamText(messageId: string, text: string, sessionId: string): Promise<void> {
+    const chatId = this.targetChatId();
+    if (!chatId || !sessionId) return;
+    let draft = this.state.drafts.get(messageId);
+    if (!draft) {
+      draft = { chatId, sessionId, text, lastEdit: 0 };
+      this.state.drafts.set(messageId, draft);
+    } else {
+      draft.text = text;
+    }
+    if (!this.state.config.stream || !text) return;
+    try {
+      await this.renderDraft(draft);
+    } catch (error) {
+      console.error("TG-Code: stream edit failed", error);
+    }
+  }
+
+  private async sendHtmlChunks(
+    chatId: number,
+    text: string,
+    firstMessageId?: number,
+  ): Promise<void> {
+    const chunks = text.trim() ? chunkHtml(toTelegramBlocks(text)) : ["✅ Done."];
+    for (let i = 0; i < chunks.length; i++) {
+      if (i === 0 && firstMessageId) {
+        try {
+          await this.tg.editMessageText(chatId, firstMessageId, chunks[i]);
+          continue;
+        } catch {
+          // fall back to a new message
+        }
+      }
+      await this.tg.sendMessage(chatId, chunks[i]);
     }
   }
 
@@ -738,44 +940,44 @@ export class Bridge {
   }
 
   async finalizeStream(sessionId: string): Promise<void> {
-    const chatId = this.activeChatId;
+    const chatId = this.targetChatId();
     if (!chatId) return;
     await this.clearRunning(chatId);
-    for (const key of this.state.drafts.keys()) {
-      try {
-        await this.tg.draftFlush(key);
-      } catch {
-        // ignore
-      }
-    }
-    // Prefer accumulated stream text (works for TUI-driven sessions too).
-    let text = Array.from(this.state.drafts.values())
-      .map((d) => d.text)
-      .join("\n")
-      .trim();
-    if (!text) {
-      try {
-        const r = await this.client.session.messages({
-          path: { id: sessionId },
-          query: { directory: this.state.config.directory },
-        });
-        const msgs = (r as any)?.data ?? r;
-        const last = Array.isArray(msgs) ? [...msgs].reverse().find((m: any) => m?.info?.role === "assistant") : null;
-        text = last?.parts?.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n") ?? "";
-      } catch {
-        // ignore
-      }
-    }
-    if (text.trim()) {
-      for (const part of chunkHtml(toTelegramBlocks(text))) {
-        await this.tg.sendMessage(chatId, part);
-      }
-    } else {
-      await this.tg.sendMessage(chatId, "✅ Done.");
+    const drafts = Array.from(this.state.drafts.entries()).filter(
+      ([, draft]) => !sessionId || draft.sessionId === sessionId,
+    );
+    if (drafts.length === 0 && !this.awaitingFinal) return;
+    this.awaitingFinal = false;
+
+    let allText = "";
+    for (const [key, draft] of drafts) {
+      allText += `${draft.text}\n`;
+      await this.sendHtmlChunks(chatId, draft.text, draft.messageId);
+      this.state.drafts.delete(key);
     }
 
-    const refs = extractMediaRefs(text);
-    await this.sendMediaFiles(chatId, refs);
-    this.state.drafts.clear();
+    if (drafts.length === 0) {
+      let text = "";
+      if (sessionId) {
+        try {
+          const r = await this.client.session.messages({
+            path: { id: sessionId },
+            query: { directory: this.state.config.directory },
+          });
+          const msgs = (r as any)?.data ?? r;
+          const last = Array.isArray(msgs)
+            ? [...msgs].reverse().find((m: any) => m?.info?.role === "assistant")
+            : null;
+          text =
+            last?.parts?.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n") ?? "";
+        } catch {
+          // ignore
+        }
+      }
+      allText = text;
+      await this.sendHtmlChunks(chatId, text);
+    }
+
+    await this.sendMediaFiles(chatId, extractMediaRefs(allText));
   }
 }

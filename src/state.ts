@@ -28,8 +28,10 @@ export interface PendingQuestion {
 
 export interface DraftState {
   chatId: number;
-  draftId: number;
+  sessionId: string;
+  messageId?: number;
   text: string;
+  lastEdit: number;
 }
 
 export class BridgeState {
@@ -45,7 +47,6 @@ export class BridgeState {
   running = true;
   commands = new Map<string, string>();
   drafts = new Map<string, DraftState>();
-  draftCounter = 1;
   projectDirectory: string;
 
   constructor(
