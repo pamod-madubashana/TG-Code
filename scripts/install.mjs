@@ -8,8 +8,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const configDir = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode");
 const repoPath = root.replace(/\\/g, "/");
 const binName = platform() === "win32" ? "tg-code-daemon.exe" : "tg-code-daemon";
-const binPath = join(root, "target", "release", binName);
-const binSpec = binPath.replace(/\\/g, "/");
+const envBin = process.env.TG_CODE_DAEMON_BIN;
+const binPath = envBin ? resolve(envBin) : join(root, "target", "release", binName);
+const binSpec = (envBin ? envBin : binPath).replace(/\\/g, "/");
 
 function ensureArrayEntry(text, key, needle, entry) {
   const pattern = new RegExp(`("${key}"\\s*:\\s*\\[)`);
@@ -42,9 +43,11 @@ console.log("TG-Code install");
 console.log(`  repo: ${root}`);
 console.log(`  config: ${configDir}`);
 
-if (!existsSync(binPath)) {
+if (!envBin && !existsSync(binPath)) {
   console.log("  building daemon (cargo build --release)...");
   execFileSync("cargo", ["build", "--release"], { cwd: root, stdio: "inherit" });
+} else if (envBin) {
+  console.log(`  using daemon binary from TG_CODE_DAEMON_BIN: ${envBin}`);
 }
 
 console.log("  building TUI plugin...");
