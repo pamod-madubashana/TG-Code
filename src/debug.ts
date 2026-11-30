@@ -8,6 +8,11 @@ export type BridgeStatus = {
   ts: number;
 };
 
+export type BridgeStatusFile = {
+  plugin?: BridgeStatus;
+  sessions: Record<string, BridgeStatus>;
+};
+
 function rootDir(): string {
   if (platform() === "win32" && process.env.APPDATA) return process.env.APPDATA;
   return join(homedir(), ".config");
@@ -17,13 +22,25 @@ function configDir(): string {
   return join(rootDir(), "tg-code");
 }
 
+function statusPath(): string {
+  return join(configDir(), "status.json");
+}
+
 export function debug(message: string): void {
   try {
     const dir = configDir();
     mkdirSync(dir, { recursive: true });
     appendFileSync(join(dir, "plugin-debug.log"), `${new Date().toISOString()} ${message}\n`);
   } catch {
-    // ignore
+  }
+}
+
+function readAll(): BridgeStatusFile {
+  try {
+    const parsed = JSON.parse(readFileSync(statusPath(), "utf8")) as BridgeStatusFile;
+    return { ...parsed, sessions: parsed.sessions ?? {} };
+  } catch {
+    return { sessions: {} };
   }
 }
 
@@ -32,26 +49,24 @@ let lastStatus = "";
 export function writeStatus(
   status: BridgeStatus["status"],
   error?: string,
+  sessionId?: string,
 ): void {
   try {
-    const signature = `${status}:${error ?? ""}`;
+    const signature = `${sessionId ?? "plugin"}:${status}:${error ?? ""}`;
     if (signature === lastStatus) return;
     lastStatus = signature;
     const dir = configDir();
     mkdirSync(dir, { recursive: true });
-    writeFileSync(
-      join(dir, "status.json"),
-      JSON.stringify({ status, error, ts: Date.now() } satisfies BridgeStatus),
-    );
+    const data = readAll();
+    const entry: BridgeStatus = { status, error, ts: Date.now() };
+    if (sessionId) data.sessions[sessionId] = entry;
+    else data.plugin = entry;
+    writeFileSync(statusPath(), JSON.stringify(data));
   } catch {
-    // ignore
   }
 }
 
-export function readStatus(): BridgeStatus | null {
-  try {
-    return JSON.parse(readFileSync(join(configDir(), "status.json"), "utf8")) as BridgeStatus;
-  } catch {
-    return null;
-  }
+export function readStatus(sessionId?: string): BridgeStatus | null {
+  const data = readAll();
+  return (sessionId ? data.sessions[sessionId] : data.plugin) ?? null;
 }
