@@ -338,17 +338,18 @@ export class Bridge {
           pending.current = Number(qIdxStr);
           pending.awaitingCustom = true;
           await this.tg.answerCallbackQuery(cq.id, "Type your answer in chat");
-          await this.tg.editMessageText(
-            chatId,
-            cq.message!.message_id,
-            escapeHtml(String(pending.questions[pending.current]?.question ?? "")),
-            { reply_markup: { inline_keyboard: [] } },
-          );
-          pending.customReplyMessageId = await this.tg.sendMessage(
-            chatId,
-            "Reply to this message with your answer…",
-            { reply_markup: { force_reply: true } },
-          );
+          const question = pending.questions[pending.current];
+          const forceText = `<b>${escapeHtml(String(question?.header ?? `Question ${pending.current + 1}/${pending.questions.length}`))}</b>\n${escapeHtml(String(question?.question ?? ""))}`;
+          if (pending.messageId) {
+            try {
+              await this.tg.deleteMessage(chatId, pending.messageId);
+            } catch {
+              // ignore
+            }
+          }
+          pending.messageId = await this.tg.sendMessage(chatId, forceText, {
+            reply_markup: { force_reply: true },
+          });
           writeStatus("question", undefined, pending.sessionID);
         }
       } else if (data.startsWith("q:")) {
@@ -620,7 +621,7 @@ export class Bridge {
   private questionBody(pending: PendingQuestion): { text: string; buttons: any[] } {
     const q = pending.questions[pending.current];
     const short = q.options.every((o: any) => String(o.label).split(/\s+/).length <= 5);
-    let text = `${escapeHtml(q.question)}`;
+    let text = `<b>${escapeHtml(String(q.header ?? `Question ${pending.current + 1}/${pending.questions.length}`))}</b>\n${escapeHtml(String(q.question ?? ""))}`;
     const buttons: any[] = [];
     if (short) {
       for (let i = 0; i < q.options.length; i++) {
@@ -695,14 +696,6 @@ export class Bridge {
       });
     } else {
       await this.tg.sendMessage(chatId, summary);
-    }
-    if (pending.customReplyMessageId) {
-      try {
-        await this.tg.deleteMessage(chatId, pending.customReplyMessageId);
-      } catch {
-        // ignore
-      }
-      pending.customReplyMessageId = undefined;
     }
     this.state.pendingQuestions.delete(pending.requestID);
     this.forgetCallbacks(
@@ -1009,13 +1002,6 @@ export class Bridge {
             }
           } else {
             await this.tg.sendMessage(chatId, text);
-          }
-        }
-        if (chatId && pending.customReplyMessageId) {
-          try {
-            await this.tg.deleteMessage(chatId, pending.customReplyMessageId);
-          } catch {
-            // ignore
           }
         }
         this.state.pendingQuestions.delete(requestId);
