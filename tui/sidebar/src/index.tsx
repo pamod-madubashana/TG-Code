@@ -7,7 +7,14 @@ import { join } from "node:path";
 import { createSignal } from "solid-js";
 
 type BridgeStatus = {
-  status: "connecting" | "connected" | "question" | "permission" | "error" | "disconnected";
+  status:
+    | "connecting"
+    | "connected"
+    | "compacting"
+    | "question"
+    | "permission"
+    | "error"
+    | "disconnected";
   error?: string;
   ts: number;
 };
@@ -116,9 +123,11 @@ const tui: TuiPlugin = async (api) => {
               ? "permission"
               : state === "connected"
                 ? "connected"
-                : state === "connecting"
-                  ? "connecting…"
-                  : state === "error"
+                : state === "compacting"
+                  ? "compacting…"
+                  : state === "connecting"
+                    ? "connecting…"
+                    : state === "error"
                     ? "error"
                     : "offline";
         const theme = (api.theme?.current ?? api.theme) as unknown as Record<string, any>;
@@ -128,11 +137,13 @@ const tui: TuiPlugin = async (api) => {
             ? color("success")
             : state === "question"
               ? color("warning")
-              : state === "permission"
-                ? color("accent")
-                : state === "connecting"
-                  ? color("warning")
-                  : color("error");
+              : state === "compacting"
+                ? color("warning")
+                : state === "permission"
+                  ? color("accent")
+                  : state === "connecting"
+                    ? color("warning")
+                    : color("error");
         const labelColor = state === "connected" ? color("textMuted") : activeColor;
         return (
           <box flexDirection="column">

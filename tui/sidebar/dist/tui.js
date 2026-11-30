@@ -110,10 +110,10 @@ const tui = async api => {
         }
         version();
         const state = current?.status ?? "offline";
-        const label = state === "question" ? "question" : state === "permission" ? "permission" : state === "connected" ? "connected" : state === "connecting" ? "connecting…" : state === "error" ? "error" : "offline";
+        const label = state === "question" ? "question" : state === "permission" ? "permission" : state === "connected" ? "connected" : state === "compacting" ? "compacting…" : state === "connecting" ? "connecting…" : state === "error" ? "error" : "offline";
         const theme = api.theme?.current ?? api.theme;
         const color = name => theme?.[name];
-        const activeColor = state === "connected" ? color("success") : state === "question" ? color("warning") : state === "permission" ? color("accent") : state === "connecting" ? color("warning") : color("error");
+        const activeColor = state === "connected" ? color("success") : state === "question" ? color("warning") : state === "compacting" ? color("warning") : state === "permission" ? color("accent") : state === "connecting" ? color("warning") : color("error");
         const labelColor = state === "connected" ? color("textMuted") : activeColor;
         return (() => {
           var _el$ = _$createElement("box"),
